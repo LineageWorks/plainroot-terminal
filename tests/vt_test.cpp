@@ -1,4 +1,5 @@
 #include "vt.hpp"
+#include "kitty_paint.hpp"
 
 #include <array>
 #include <cstdio>
@@ -30,6 +31,12 @@ std::string text(GhosttyTerminal terminal) {
 }  // namespace
 
 int main() try {
+  expect(kitty_image_placeholder("\U0010eeee\u0305\u0305") &&
+      !kitty_image_placeholder("\u754c\u0305"), "treat Kitty marks as image data and keep ordinary text");
+  const auto edge = kitty_texture_uv(0, 353, 486, 13, 486, 365);
+  expect(edge && (*edge)[1] == 353.F / 365 && (*edge)[3] == 1.F &&
+      !kitty_texture_uv(0, 365, 486, 13, 486, 365),
+      "clip the last image slice to the texture and discard slices outside it");
   Terminal::initialize_process();
   Terminal terminal;
   expect(ghostty_terminal_resize(terminal.get(), 60, 10, 9, 18) == GHOSTTY_SUCCESS,

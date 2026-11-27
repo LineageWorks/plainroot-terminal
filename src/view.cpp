@@ -1,4 +1,5 @@
 #include "view.hpp"
+#include "kitty_paint.hpp"
 
 #include <fribidi.h>
 #include <glib.h>
@@ -186,7 +187,10 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
         GhosttyBuffer utf8{bytes.data(), bytes.size(), 0};
         if (ghostty_render_state_row_cells_get(cells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
                                              &utf8) == GHOSTTY_SUCCESS && utf8.len != 0) {
-          cell.text.assign(reinterpret_cast<const char *>(utf8.ptr), utf8.len);
+          const std::string_view grapheme(reinterpret_cast<const char *>(utf8.ptr), utf8.len);
+          // Ghostty exports the image fragments for these cells separately.
+          // Preserve the cell background and leave the placement marker undrawn.
+          if (!kitty_image_placeholder(grapheme)) cell.text = grapheme;
           GhosttyCell raw{};
           GhosttyCellWide width{};
           if (ghostty_render_state_row_cells_get(cells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
@@ -233,16 +237,16 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
       const TextureKey key{placement.id, placement.generation};
       const auto *texture = image(window, graphics, key);
       if (!texture) continue;
+      const auto uv = kitty_texture_uv(placement.src_x, placement.src_y, placement.src_width,
+                                        placement.src_height, texture->width, texture->height);
+      if (!uv) continue;
       used.insert(key);
       auto item = command(PLAINROOT_RENDER_COMMAND_IMAGE,
           origin_x + placement.col * cell_width_ + placement.offset_x / scale,
           origin_y + placement.row * cell_height_ + placement.offset_y / scale,
           placement.pixel_width / scale, placement.pixel_height / scale, {1, 1, 1, 1});
       item.image_id = texture->id;
-      item.uv[0] = float(placement.src_x) / texture->width;
-      item.uv[1] = float(placement.src_y) / texture->height;
-      item.uv[2] = float(placement.src_x + placement.src_width) / texture->width;
-      item.uv[3] = float(placement.src_y + placement.src_height) / texture->height;
+      std::ranges::copy(*uv, item.uv);
       if (!emit(item)) return false;
     }
     return true;
