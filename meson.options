@@ -1,0 +1,2 @@
+option('terminal', type: 'feature', value: 'auto',
+  description: 'Build the graphical terminal and emulation tests when libghostty-vt is available')

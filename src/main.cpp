@@ -1,0 +1,367 @@
+#include "pty.hpp"
+#include "view.hpp"
+
+#include <plainroot/i18n/i18n.h>
+#include <glib-unix.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace plainroot::terminal {
+namespace {
+
+constexpr const char *app_id = "org.plainroot.Terminal";
+constexpr size_t write_limit = 1024 * 1024;
+constexpr size_t read_limit = 128 * 1024;
+
+const char *_(const char *message) {
+  return plainroot_i18n_gettext_v1("plainroot-terminal", message);
+}
+
+GhosttyKey terminal_key(uint32_t key, gunichar &scalar) {
+  switch (key) {
+    case PLAINROOT_UI_KEY_TAB: return GHOSTTY_KEY_TAB;
+    case PLAINROOT_UI_KEY_ENTER: return GHOSTTY_KEY_ENTER;
+    case PLAINROOT_UI_KEY_SPACE: return GHOSTTY_KEY_SPACE;
+    case PLAINROOT_UI_KEY_ESCAPE: return GHOSTTY_KEY_ESCAPE;
+    case PLAINROOT_UI_KEY_BACKSPACE: return GHOSTTY_KEY_BACKSPACE;
+    case PLAINROOT_UI_KEY_DELETE: return GHOSTTY_KEY_DELETE;
+    case PLAINROOT_UI_KEY_LEFT: return GHOSTTY_KEY_ARROW_LEFT;
+    case PLAINROOT_UI_KEY_RIGHT: return GHOSTTY_KEY_ARROW_RIGHT;
+    case PLAINROOT_UI_KEY_UP: return GHOSTTY_KEY_ARROW_UP;
+    case PLAINROOT_UI_KEY_DOWN: return GHOSTTY_KEY_ARROW_DOWN;
+    case PLAINROOT_UI_KEY_HOME: return GHOSTTY_KEY_HOME;
+    case PLAINROOT_UI_KEY_END: return GHOSTTY_KEY_END;
+    case PLAINROOT_UI_KEY_PAGE_UP: return GHOSTTY_KEY_PAGE_UP;
+    case PLAINROOT_UI_KEY_PAGE_DOWN: return GHOSTTY_KEY_PAGE_DOWN;
+    case PLAINROOT_UI_KEY_F2: return GHOSTTY_KEY_F2;
+    case PLAINROOT_UI_KEY_COPY: scalar = 'c'; return GHOSTTY_KEY_C;
+    case PLAINROOT_UI_KEY_PASTE: scalar = 'v'; return GHOSTTY_KEY_V;
+    case PLAINROOT_UI_KEY_CUT: scalar = 'x'; return GHOSTTY_KEY_X;
+    case PLAINROOT_UI_KEY_SELECT_ALL: scalar = 'a'; return GHOSTTY_KEY_A;
+    default: break;
+  }
+  if (key >= PLAINROOT_UI_KEY_CHARACTER_BASE_V1)
+    scalar = key - PLAINROOT_UI_KEY_CHARACTER_BASE_V1;
+  if (scalar >= 'a' && scalar <= 'z')
+    return static_cast<GhosttyKey>(GHOSTTY_KEY_A + scalar - 'a');
+  if (scalar >= '0' && scalar <= '9')
+    return static_cast<GhosttyKey>(GHOSTTY_KEY_DIGIT_0 + scalar - '0');
+  return GHOSTTY_KEY_UNIDENTIFIED;
+}
+
+class Window {
+ public:
+  explicit Window(Pty &pty) : pty_(pty) {}
+  ~Window() {
+    for (const auto source : {read_source_, write_source_, child_source_})
+      if (source) g_source_remove(source);
+    ghostty_key_event_free(key_);
+    ghostty_key_encoder_free(encoder_);
+  }
+  void run() {
+    std::array<char, 512> error{};
+    const plainroot_toolkit_application_options_v1 app_options{sizeof(app_options), nullptr, 0};
+    std::unique_ptr<plainroot_toolkit_application, decltype(&plainroot_toolkit_application_destroy)>
+        app(plainroot_toolkit_application_create_v1(&app_options, error.data(), error.size()),
+            plainroot_toolkit_application_destroy);
+    if (!app) throw std::runtime_error(error.data());
+    app_ = app.get();
+
+    const auto *language = plainroot_i18n_language_tag_v1();
+    const plainroot_toolkit_font_resolver_options_v1 options{sizeof(options), "monospace", language, nullptr};
+    const std::unique_ptr<plainroot_toolkit_font_set, decltype(&plainroot_toolkit_font_set_destroy)>
+        fonts(plainroot_toolkit_font_set_create_v1(&options), plainroot_toolkit_font_set_destroy);
+    if (!fonts) throw std::runtime_error("terminal font set");
+    View view(fonts.get());
+    view_ = &view;
+    plainroot_ui_context_options_v5 context{};
+    context.struct_size = sizeof(context);
+    context.base.struct_size = sizeof(context.base);
+    context.base.base.struct_size = sizeof(context.base.base);
+    context.base.base.base.struct_size = sizeof(context.base.base.base);
+    auto &text = context.base.base.base.base;
+    text.struct_size = sizeof(text);
+    text.language = language;
+    text.text_direction = plainroot_i18n_get_layout_direction_v1() == PLAINROOT_I18N_LAYOUT_DIRECTION_RTL
+        ? PLAINROOT_UI_TEXT_RTL : PLAINROOT_UI_TEXT_LTR;
+
+    ui_.reset(plainroot_toolkit_ui_context_create_with_fonts_v1(fonts.get(), &context));
+    if (!ui_ || ghostty_key_encoder_new(nullptr, &encoder_) != GHOSTTY_SUCCESS ||
+        ghostty_key_event_new(nullptr, &key_) != GHOSTTY_SUCCESS)
+      throw std::runtime_error("terminal view initialization");
+    auto *surface = plainroot_ui_box_create_v1(ui_.get(), PLAINROOT_UI_AXIS_VERTICAL, 0, 1);
+    if (!surface || plainroot_ui_context_set_root_v1(ui_.get(), surface) != PLAINROOT_UI_RESULT_OK ||
+        plainroot_ui_widget_set_input_callbacks_v1(surface, input, committed, scroll, this) !=
+            PLAINROOT_UI_RESULT_OK ||
+        plainroot_ui_widget_set_render_callback_v1(surface, paint, this) != PLAINROOT_UI_RESULT_OK)
+      throw std::runtime_error("terminal widget initialization");
+    const auto *name = _("Terminal session");
+    (void)plainroot_ui_widget_set_accessible_name_v1(surface, name, std::strlen(name));
+    (void)plainroot_ui_widget_accessibility_perform_action_v1(surface, PLAINROOT_UI_ACCESSIBILITY_ACTION_FOCUS);
+
+    plainroot_toolkit_window_options_v1 window_options{};
+    window_options.struct_size = sizeof(window_options);
+    window_options.app_id = app_id;
+    window_options.title = _("Terminal");
+    window_options.initial_width = 900;
+    window_options.initial_height = 560;
+    window_options.minimum_width = 180;
+    window_options.minimum_height = 100;
+    window_options.ui_context = ui_.get();
+    window_options.clear_color[3] = 1;
+    if (plainroot_toolkit_window_create_v1(app_, &window_options, nullptr, nullptr,
+                                         &window_, error.data(), error.size()) !=
+        PLAINROOT_TOOLKIT_RESULT_OK) throw std::runtime_error(error.data());
+
+    if (ghostty_terminal_set(terminal_.get(), GHOSTTY_TERMINAL_OPT_USERDATA, this) != GHOSTTY_SUCCESS ||
+        ghostty_terminal_set(terminal_.get(), GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                             reinterpret_cast<const void *>(reply)) != GHOSTTY_SUCCESS)
+      throw std::runtime_error("terminal request handler");
+    read_source_ = g_unix_fd_add(pty_.descriptor(), GIOCondition(G_IO_IN | G_IO_HUP | G_IO_ERR),
+                                readable, this);
+    child_source_ = g_child_watch_add(pty_.child(), child_exited, this);
+    const auto result = plainroot_toolkit_application_run_v1(app_, error.data(), error.size());
+    if (result != PLAINROOT_TOOLKIT_RESULT_OK) throw std::runtime_error(error.data());
+  }
+
+ private:
+  void update_size(const plainroot_ui_rect_v1 &bounds) {
+    plainroot_toolkit_window_state_v1 state{};
+    state.struct_size = sizeof(state);
+    if (plainroot_toolkit_window_get_state(window_, &state) == PLAINROOT_TOOLKIT_RESULT_OK &&
+        state.scale > 0) scale_ = state.scale;
+    const auto cells = [](float extent, float cell) {
+      return static_cast<uint16_t>(std::clamp(std::floor((extent - 2 * grid_inset) / cell),
+                                               1.F, 1000.F));
+    };
+    const auto pixel = [&](float extent) {
+      return static_cast<uint16_t>(std::clamp(std::round(extent * scale_), 1.F, 65535.F));
+    };
+    const auto columns = cells(bounds.width, view_->cell_width());
+    const auto rows = cells(bounds.height, view_->cell_height());
+    const auto cell_width = pixel(view_->cell_width());
+    const auto cell_height = pixel(view_->cell_height());
+    if (std::array{columns, rows, cell_width, cell_height} == size_) return;
+    if (ghostty_terminal_resize(terminal_.get(), columns, rows, cell_width, cell_height) ==
+        GHOSTTY_SUCCESS) {
+      size_ = {columns, rows, cell_width, cell_height};
+      (void)pty_.resize(columns, rows, pixel(columns * view_->cell_width()),
+                         pixel(rows * view_->cell_height()));
+    }
+  }
+
+  static int paint(void *data, const plainroot_ui_rect_v1 *bounds, const plainroot_ui_theme_v1 *,
+                   plainroot_render_command_list_v2 *commands) noexcept {
+    auto &self = *static_cast<Window *>(data);
+    try {
+      self.update_size(*bounds);
+      return self.view_->draw(self.terminal_, self.window_, self.ui_.get(), *bounds, commands, self.scale_);
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "plainroot-terminal: %s\n", error.what());
+      return 0;
+    }
+  }
+
+  static gboolean readable(int fd, GIOCondition, void *data) {
+    auto &self = *static_cast<Window *>(data);
+    std::array<uint8_t, 16384> bytes{};
+    size_t total = 0;
+    bool done = false;
+    while (total < read_limit) {
+      const auto size = read(fd, bytes.data(), bytes.size());
+      if (size > 0) {
+        self.terminal_.feed(std::span(bytes.data(), static_cast<size_t>(size)));
+        total += size;
+      } else {
+        if (size < 0 && errno == EINTR) continue;
+        done = size == 0 || errno != EAGAIN;
+        break;
+      }
+    }
+    if (total) (void)plainroot_toolkit_window_request_redraw(self.window_);
+    if (done) self.read_source_ = 0;
+    return done ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+  }
+
+  static void child_exited(GPid, int, void *data) {
+    auto &self = *static_cast<Window *>(data);
+    self.child_source_ = 0;
+    self.pty_.child_reaped();
+    plainroot_toolkit_application_quit(self.app_);
+  }
+
+  bool flush() {
+    while (write_offset_ < output_.size()) {
+      const auto result = write(pty_.descriptor(), output_.data() + write_offset_,
+                                output_.size() - write_offset_);
+      if (result > 0) write_offset_ += result;
+      else if (result < 0 && errno == EINTR) continue;
+      else if (result < 0 && errno == EAGAIN) return false;
+      else break;
+    }
+    output_.clear();
+    write_offset_ = 0;
+    return true;
+  }
+
+  void send(const uint8_t *bytes, size_t length) {
+    if (!length) return;
+    if (write_offset_) {
+      output_.erase(0, write_offset_);
+      write_offset_ = 0;
+    }
+    if (length > write_limit - output_.size()) return;
+    output_.append(reinterpret_cast<const char *>(bytes), length);
+    if (flush() || write_source_) return;
+    write_source_ = g_unix_fd_add(pty_.descriptor(), GIOCondition(G_IO_OUT | G_IO_HUP | G_IO_ERR),
+        [](int, GIOCondition condition, void *data) -> gboolean {
+          auto &self = *static_cast<Window *>(data);
+          if ((condition & (G_IO_HUP | G_IO_ERR)) == 0 && !self.flush()) return G_SOURCE_CONTINUE;
+          self.write_source_ = 0;
+          return G_SOURCE_REMOVE;
+        }, this);
+  }
+
+  static void reply(GhosttyTerminal, void *data, const uint8_t *bytes, size_t length) noexcept {
+    try { static_cast<Window *>(data)->send(bytes, length); }
+    catch (const std::exception &) {}
+  }
+
+  static plainroot_ui_result_v1 input(void *data, plainroot_ui_widget *,
+                                     const plainroot_ui_event_v1 *event, uint8_t *handled) noexcept {
+    auto &self = *static_cast<Window *>(data);
+    if (event->type != PLAINROOT_UI_EVENT_KEY_DOWN) return PLAINROOT_UI_RESULT_OK;
+    try {
+      if (event->key == PLAINROOT_UI_KEY_PASTE &&
+          event->modifiers == (PLAINROOT_UI_MODIFIER_CONTROL | PLAINROOT_UI_MODIFIER_SHIFT)) {
+        self.pasting_ = true;
+        *handled = PLAINROOT_UI_EVENT_HANDLED;
+      } else {
+        self.pasting_ = false;
+        self.encode(event->key, event->modifiers);
+        *handled = PLAINROOT_UI_EVENT_HANDLED_NO_DEFAULT_NO_REDRAW;
+      }
+    } catch (const std::exception &) {
+      return PLAINROOT_UI_RESULT_INVALID_ARGUMENT;
+    }
+    return PLAINROOT_UI_RESULT_OK;
+  }
+
+  void encode(uint32_t key, uint32_t modifiers) {
+    gunichar scalar = 0;
+    const GhosttyKey mapped = terminal_key(key, scalar);
+    if (!scalar && mapped == GHOSTTY_KEY_UNIDENTIFIED) return;
+    GhosttyMods mods = 0;
+    if (modifiers & PLAINROOT_UI_MODIFIER_CONTROL) mods |= GHOSTTY_MODS_CTRL;
+    if (modifiers & PLAINROOT_UI_MODIFIER_ALT) mods |= GHOSTTY_MODS_ALT;
+    if (modifiers & PLAINROOT_UI_MODIFIER_SHIFT) mods |= GHOSTTY_MODS_SHIFT;
+    if (modifiers & PLAINROOT_UI_MODIFIER_SUPER) mods |= GHOSTTY_MODS_SUPER;
+    std::array<char, 8> utf8{};
+    const auto length = scalar ? g_unichar_to_utf8((mods & GHOSTTY_MODS_SHIFT) ?
+        g_unichar_toupper(scalar) : scalar, utf8.data()) : 0;
+    ghostty_key_encoder_set_from_terminal(encoder_, terminal_.get());
+    ghostty_key_event_set_action(key_, GHOSTTY_KEY_ACTION_PRESS);
+    ghostty_key_event_set_key(key_, mapped);
+    ghostty_key_event_set_mods(key_, mods);
+    ghostty_key_event_set_unshifted_codepoint(key_, scalar);
+    ghostty_key_event_set_utf8(key_, {reinterpret_cast<const uint8_t *>(utf8.data()),
+                                    static_cast<size_t>(length)});
+    std::array<uint8_t, 128> bytes{};
+    size_t count = 0;
+    if (ghostty_key_encoder_encode(encoder_, key_, bytes.data(), bytes.size(), &count) ==
+        GHOSTTY_SUCCESS && count) {
+      terminal_.live_view();
+      send(bytes.data(), count);
+    }
+  }
+
+  static plainroot_ui_result_v1 committed(void *data, plainroot_ui_widget *, const char *text,
+                                         uint32_t length, uint8_t *handled) noexcept {
+    auto &self = *static_cast<Window *>(data);
+    try {
+      self.terminal_.live_view();
+      const auto *bytes = reinterpret_cast<const uint8_t *>(text);
+      if (std::exchange(self.pasting_, false) && length <= write_limit) {
+        GhosttyTerminalModeConfig mode{GHOSTTY_MODE_BRACKETED_PASTE, false};
+        ghostty_terminal_get(self.terminal_.get(), GHOSTTY_TERMINAL_DATA_MODE, &mode);
+        std::vector<uint8_t> encoded(length + 12);
+        std::string paste(text, length);
+        size_t used = 0;
+        if (ghostty_paste_encode(paste.data(), length, mode.value, encoded.data(), encoded.size(), &used) ==
+            GHOSTTY_SUCCESS) self.send(encoded.data(), used);
+      } else {
+        self.send(bytes, length);
+      }
+    } catch (const std::exception &) {
+      return PLAINROOT_UI_RESULT_INVALID_ARGUMENT;
+    }
+    *handled = PLAINROOT_UI_EVENT_HANDLED_NO_DEFAULT;
+    return PLAINROOT_UI_RESULT_OK;
+  }
+
+  static plainroot_ui_result_v1 scroll(void *data, plainroot_ui_widget *, float, float dy,
+                                      uint8_t *handled) {
+    auto &self = *static_cast<Window *>(data);
+    if (dy != 0) {
+      self.terminal_.scroll((dy < 0 ? -1 : 1) *
+                           static_cast<int>(std::clamp(std::abs(dy) / 8, 1.F, 24.F)));
+      *handled = PLAINROOT_UI_EVENT_HANDLED;
+    }
+    return PLAINROOT_UI_RESULT_OK;
+  }
+
+  Pty &pty_;
+  Terminal terminal_;
+  std::unique_ptr<plainroot_ui_context, decltype(&plainroot_ui_context_destroy)>
+      ui_{nullptr, plainroot_ui_context_destroy};
+  plainroot_toolkit_application *app_ = nullptr;
+  plainroot_toolkit_window *window_ = nullptr;
+  View *view_ = nullptr;
+  GhosttyKeyEncoder encoder_ = nullptr;
+  GhosttyKeyEvent key_ = nullptr;
+  unsigned read_source_ = 0, write_source_ = 0, child_source_ = 0;
+  std::string output_;
+  size_t write_offset_ = 0;
+  bool pasting_ = false;
+  std::array<uint16_t, 4> size_{};
+  float scale_ = 1;
+};
+
+int launch() {
+  Pty pty(Shell::for_current_user());
+  Terminal::initialize_process();
+  Window(pty).run();
+  return EXIT_SUCCESS;
+}
+
+}  // namespace
+}  // namespace plainroot::terminal
+
+int main() {
+  using namespace plainroot::terminal;
+  plainroot_i18n_options_v1 options{};
+  options.struct_size = sizeof(options);
+  options.fallback_language_tag = "en-US";
+  std::array<char, 512> error{};
+  if (plainroot_i18n_initialize_v1(&options, error.data(), error.size()) != PLAINROOT_I18N_RESULT_OK ||
+      plainroot_i18n_bind_domain_v1("plainroot-terminal", nullptr, error.data(), error.size()) !=
+          PLAINROOT_I18N_RESULT_OK) {
+    std::fprintf(stderr, "%s\n", error.data());
+    return EXIT_FAILURE;
+  }
+  try { return launch(); }
+  catch (const std::exception &failure) {
+    std::fprintf(stderr, "%s\n%s\n", _("Could not start Terminal."), failure.what());
+    return EXIT_FAILURE;
+  }
+}

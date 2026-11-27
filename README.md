@@ -1,0 +1,36 @@
+# Plainroot Terminal
+
+Plainroot Terminal opens one window into the current user's account shell.
+It starts the shell interactively in the account's home directory. Typing
+`exit` closes the window. The view follows the desktop theme and adjusts the
+PTY size when the window changes size.
+
+The first implementation uses libghostty-vt for the terminal state, Unicode
+graphemes, scrollback, and direct Kitty graphics. Plainroot renders the
+terminal cells and images. The pointer wheel scrolls back, typing returns to
+the live viewport, and Ctrl+Shift+V pastes text. Images use direct PNG, RGB,
+or RGBA payloads with bounded storage. The terminal uses fixed cell
+coordinates in every interface locale.
+
+## Build from Plainroot Desktop
+
+The native executable needs the static libghostty-vt development package
+(`libghostty-vt-static.pc`, version 1.0.2 or newer). A system installation
+works. For a workspace-local build, follow the [libghostty-vt source
+instructions](https://lib.ghostty.org/vt/installing.html#build-from-source)
+and install it into the Desktop workspace's `build/terminal-deps` directory,
+or set `PLAINROOT_TERMINAL_BACKEND_PREFIX` to another development prefix.
+Desktop discovers the package in `lib/pkgconfig` under that prefix.
+
+Run these commands at the Desktop root:
+
+```sh
+just run-terminal
+just --set locale ar run-terminal
+just test-project plainroot-terminal
+```
+
+The standalone Meson project accepts `-Dterminal=enabled` to require the
+backend. With the default `auto` option, a build without the backend still
+provides the PTY lifecycle test. With the backend, the build also tests
+Unicode, image decoding and placement, and scrollback.

@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Name[de]=Terminal
+Name[ru]=Терминал
+Name[ar]=الطرفية
+Name[he]=מסוף
+Comment=Open the default shell
+Comment[de]=Die Standard-Shell öffnen
+Comment[ru]=Открыть оболочку по умолчанию
+Comment[ar]=افتح الصدفة الافتراضية
+Comment[he]=פתיחת מעטפת ברירת המחדל
+Exec=plainroot-terminal
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;

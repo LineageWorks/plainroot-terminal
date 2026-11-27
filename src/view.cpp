@@ -1,0 +1,313 @@
+#include "view.hpp"
+
+#include <fribidi.h>
+#include <glib.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+namespace plainroot::terminal {
+namespace {
+
+constexpr float font_size = 14;
+using Color = std::array<float, 4>;
+
+Color color(GhosttyColorRgb rgb) { return {rgb.r / 255.F, rgb.g / 255.F, rgb.b / 255.F, 1.F}; }
+
+plainroot_render_command_v2 command(uint32_t type, float x, float y, float width, float height,
+                                    const Color &color) {
+  plainroot_render_command_v2 result{};
+  result.struct_size = sizeof(result);
+  result.base.struct_size = sizeof(result.base);
+  result.base.type = type;
+  result.base.x = x;
+  result.base.y = y;
+  result.base.width = width;
+  result.base.height = height;
+  std::ranges::copy(color, result.base.color);
+  return result;
+}
+
+struct Cell {
+  uint16_t col, row;
+  float width;
+  Color foreground;
+  std::optional<Color> background;
+  GhosttyStyleFlags flags;
+  std::string text;
+};
+
+bool rtl_letter(std::string_view text) {
+  if (text.empty()) return false;
+  const auto type = fribidi_get_bidi_type(g_utf8_get_char(text.data()));
+  return FRIBIDI_IS_LETTER(type) && FRIBIDI_IS_RTL(type);
+}
+
+struct Placement {
+  uint32_t id;
+  uint64_t generation;
+  GhosttyImageLayer layer;
+  int32_t col, row;
+  uint32_t offset_x, offset_y, pixel_width, pixel_height, src_x, src_y, src_width, src_height;
+};
+
+}  // namespace
+
+View::View(plainroot_toolkit_font_set *fonts) {
+  std::vector<plainroot_render_text_font_source_v1> sources;
+  for (size_t i = 0; i < plainroot_toolkit_font_set_face_count(fonts); ++i) {
+    plainroot_toolkit_font_face_info_v1 face{};
+    face.struct_size = sizeof(face);
+    if (plainroot_toolkit_font_set_face_v1(fonts, i, &face)) {
+      sources.push_back({sizeof(plainroot_render_text_font_source_v1), face.font_data,
+                         face.font_data_size, face.face_index, nullptr, 0});
+    }
+  }
+  const plainroot_render_text_context_options_v3 options{sizeof(options), sources.data(), sources.size()};
+  text_.reset(plainroot_render_text_context_create_v3(&options));
+  auto em = shape("M");
+  plainroot_render_text_metrics_v1 metrics{};
+  metrics.struct_size = sizeof(metrics);
+  if (!em || !plainroot_render_text_layout_metrics_v1(em.get(), &metrics) || metrics.advance_x <= 0)
+    throw std::runtime_error("terminal font metrics");
+  cell_width_ = std::ceil(metrics.advance_x);
+  cell_height_ = std::ceil(std::max(font_size + 2, metrics.ascent + metrics.descent + metrics.line_gap));
+  baseline_ = metrics.ascent + (cell_height_ - metrics.ascent - metrics.descent) / 2;
+
+  if (ghostty_render_state_new(nullptr, &state_) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_row_iterator_new(nullptr, &rows_) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_row_cells_new(nullptr, &cells_) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_image_iterator_new(nullptr, &images_) == GHOSTTY_SUCCESS) return;
+  ghostty_render_state_image_iterator_free(images_);
+  ghostty_render_state_row_cells_free(cells_);
+  ghostty_render_state_row_iterator_free(rows_);
+  ghostty_render_state_free(state_);
+  throw std::runtime_error("ghostty render state");
+}
+
+View::~View() {
+  ghostty_render_state_image_iterator_free(images_);
+  ghostty_render_state_row_cells_free(cells_);
+  ghostty_render_state_row_iterator_free(rows_);
+  ghostty_render_state_free(state_);
+}
+
+View::Text View::shape(std::string_view word, bool bold, bool rtl) const {
+  const plainroot_render_text_layout_options_v2 options{
+      sizeof(options), {sizeof(options.base), word.data(), static_cast<uint32_t>(word.size()),
+      font_size, rtl ? PLAINROOT_RENDER_TEXT_RTL : PLAINROOT_RENDER_TEXT_LTR, 0, nullptr},
+      bold ? 700.F : 400.F, 0, 0};
+  return {plainroot_render_text_layout_create_v2(text_.get(), &options),
+          plainroot_render_text_layout_destroy};
+}
+
+plainroot_render_text_layout *View::glyph(std::string_view text, bool bold, bool rtl) {
+  const auto key = std::tuple(std::string(text), bold, rtl);
+  if (const auto found = glyphs_.find(key); found != glyphs_.end()) return found->second.get();
+  if (glyphs_.size() >= 2048) glyphs_.clear();
+  return glyphs_.emplace(key, shape(text, bold)).first->second.get();
+}
+
+const View::Texture *View::image(plainroot_toolkit_window *window, GhosttyKittyGraphics graphics,
+                                const TextureKey &key) {
+  if (const auto existing = textures_.find(key); existing != textures_.end())
+    return &existing->second;
+  const auto raw = ghostty_kitty_graphics_image(graphics, key.first);
+  if (!raw) return nullptr;
+  Texture texture{};
+  GhosttyString pixels{};
+  GhosttyKittyImageFormat format{};
+  if (ghostty_kitty_graphics_image_get(raw, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH, &texture.width) != GHOSTTY_SUCCESS ||
+      ghostty_kitty_graphics_image_get(raw, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT, &texture.height) != GHOSTTY_SUCCESS ||
+      ghostty_kitty_graphics_image_get(raw, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT, &format) != GHOSTTY_SUCCESS ||
+      ghostty_kitty_graphics_image_get(raw, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS, &pixels) != GHOSTTY_SUCCESS ||
+      !texture.width || !texture.height) return nullptr;
+
+  const size_t count = size_t(texture.width) * texture.height;
+  std::vector<uint8_t> rgba;
+  if (format == GHOSTTY_KITTY_IMAGE_FORMAT_RGB && pixels.len == count * 3) {
+    rgba.resize(count * 4);
+    for (size_t i = 0; i < count; ++i) {
+      std::copy_n(pixels.ptr + i * 3, 3, rgba.data() + i * 4);
+      rgba[i * 4 + 3] = 255;
+    }
+    pixels = {rgba.data(), rgba.size()};
+  } else if (format != GHOSTTY_KITTY_IMAGE_FORMAT_RGBA || pixels.len != count * 4) {
+    return nullptr;
+  }
+  const plainroot_toolkit_image_data_v1 data{sizeof(data), texture.width, texture.height,
+                                             texture.width * 4, pixels.ptr, pixels.len};
+  if (plainroot_toolkit_window_create_image_v1(window, &data, &texture.id, nullptr, 0) !=
+      PLAINROOT_TOOLKIT_RESULT_OK) return nullptr;
+  return &textures_.emplace(key, texture).first->second;
+}
+
+int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_ui_context *ui,
+               const plainroot_ui_rect_v1 &bounds, plainroot_render_command_list_v2 *commands,
+               float scale) {
+  const auto emit = [&](const auto &item) { return plainroot_render_command_list_v2_emit(commands, &item); };
+  Color foreground{}, background{};
+  (void)plainroot_ui_context_theme_color_v5(ui, PLAINROOT_UI_COLOR_ON_SURFACE_V3, foreground.data());
+  (void)plainroot_ui_context_theme_color_v5(ui, PLAINROOT_UI_COLOR_SURFACE_V3, background.data());
+  const float origin_x = bounds.x + grid_inset;
+  const float origin_y = bounds.y + grid_inset;
+  if (!emit(command(PLAINROOT_RENDER_COMMAND_RECTANGLE, bounds.x, bounds.y,
+                    bounds.width, bounds.height, background))) return 0;
+  if (ghostty_render_state_update(state_, terminal.get()) != GHOSTTY_SUCCESS) return 1;
+
+  std::vector<Cell> visible;
+  if (ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rows_) != GHOSTTY_SUCCESS)
+    return 1;
+  uint16_t row = 0;
+  while (ghostty_render_state_row_iterator_next(rows_)) {
+    if (ghostty_render_state_row_get(rows_, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells_) != GHOSTTY_SUCCESS) break;
+    uint16_t col = 0;
+    while (ghostty_render_state_row_cells_next(cells_)) {
+      GhosttyColorRgb rgb{};
+      GhosttyStyle style{};
+      ghostty_render_state_row_cells_get(cells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
+      Cell cell{col++, row, cell_width_, foreground, std::nullopt, style.flags, {}};
+      if (ghostty_render_state_row_cells_get(cells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                                           &rgb) == GHOSTTY_SUCCESS) cell.background = color(rgb);
+      if (ghostty_render_state_row_cells_get(cells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                                           &rgb) == GHOSTTY_SUCCESS) cell.foreground = color(rgb);
+      if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) {
+        const Color reverse = cell.background.value_or(background);
+        cell.background = cell.foreground;
+        cell.foreground = reverse;
+      }
+      if (!(style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE)) {
+        std::array<uint8_t, 256> bytes{};
+        GhosttyBuffer utf8{bytes.data(), bytes.size(), 0};
+        if (ghostty_render_state_row_cells_get(cells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                                             &utf8) == GHOSTTY_SUCCESS && utf8.len != 0) {
+          cell.text.assign(reinterpret_cast<const char *>(utf8.ptr), utf8.len);
+          GhosttyCell raw{};
+          GhosttyCellWide width{};
+          if (ghostty_render_state_row_cells_get(cells_, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                                                 &raw) == GHOSTTY_SUCCESS &&
+              ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &width) == GHOSTTY_SUCCESS &&
+              width == GHOSTTY_CELL_WIDE_WIDE) cell.width *= 2;
+        }
+      }
+      if (cell.background || !cell.text.empty()) visible.push_back(std::move(cell));
+    }
+    ++row;
+  }
+
+  std::vector<Placement> placements;
+  GhosttyKittyGraphics graphics = nullptr;
+  if (ghostty_terminal_get(terminal.get(), GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,
+                           &graphics) == GHOSTTY_SUCCESS &&
+      ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,
+                               &images_) == GHOSTTY_SUCCESS) {
+    while (ghostty_render_state_image_iterator_next(images_)) {
+      Placement placement{};
+      GhosttyImageProtocol protocol{};
+      const GhosttyRenderStateImageData keys[]{
+          GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL, GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
+          GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION, GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER,
+          GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL, GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
+          GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X, GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y,
+          GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH, GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
+          GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y,
+          GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT};
+      void *values[]{&protocol, &placement.id, &placement.generation, &placement.layer,
+          &placement.col, &placement.row, &placement.offset_x, &placement.offset_y,
+          &placement.pixel_width, &placement.pixel_height, &placement.src_x, &placement.src_y,
+          &placement.src_width, &placement.src_height};
+      if (ghostty_render_state_image_get_multi(images_, std::size(keys), keys, values, nullptr) ==
+          GHOSTTY_SUCCESS && protocol == GHOSTTY_IMAGE_PROTOCOL_KITTY) placements.push_back(placement);
+    }
+  }
+
+  std::set<TextureKey> used;
+  const auto draw_images = [&](GhosttyImageLayer layer) {
+    for (const auto &placement : placements) {
+      if (placement.layer != layer || !placement.pixel_width || !placement.pixel_height) continue;
+      const TextureKey key{placement.id, placement.generation};
+      const auto *texture = image(window, graphics, key);
+      if (!texture) continue;
+      used.insert(key);
+      auto item = command(PLAINROOT_RENDER_COMMAND_IMAGE,
+          origin_x + placement.col * cell_width_ + placement.offset_x / scale,
+          origin_y + placement.row * cell_height_ + placement.offset_y / scale,
+          placement.pixel_width / scale, placement.pixel_height / scale, {1, 1, 1, 1});
+      item.image_id = texture->id;
+      item.uv[0] = float(placement.src_x) / texture->width;
+      item.uv[1] = float(placement.src_y) / texture->height;
+      item.uv[2] = float(placement.src_x + placement.src_width) / texture->width;
+      item.uv[3] = float(placement.src_y + placement.src_height) / texture->height;
+      if (!emit(item)) return false;
+    }
+    return true;
+  };
+  if (!draw_images(GHOSTTY_IMAGE_LAYER_BELOW_BACKGROUND)) return 0;
+  for (const auto &cell : visible) {
+    if (cell.background && !emit(command(PLAINROOT_RENDER_COMMAND_RECTANGLE,
+        origin_x + cell.col * cell_width_, origin_y + cell.row * cell_height_,
+        cell_width_, cell_height_, *cell.background))) return 0;
+  }
+  if (!draw_images(GHOSTTY_IMAGE_LAYER_BELOW_TEXT)) return 0;
+  for (size_t index = 0; index < visible.size();) {
+    const auto &cell = visible[index++];
+    if (cell.text.empty()) continue;
+    const bool rtl = rtl_letter(cell.text);
+    std::string text = cell.text;
+    float width = cell.width;
+    // Shape adjacent RTL letters together so joining and visual order are
+    // resolved within their original group of terminal columns.
+    uint16_t last_col = cell.col;
+    while (rtl && index < visible.size()) {
+      const auto &next = visible[index];
+      if (next.row != cell.row || next.col != last_col + 1 || next.flags != cell.flags ||
+          next.foreground != cell.foreground || !rtl_letter(next.text)) break;
+      text += next.text;
+      width += next.width;
+      last_col = next.col;
+      ++index;
+    }
+    auto *layout = glyph(text, (cell.flags & GHOSTTY_STYLE_FLAG_BOLD) != 0, rtl);
+    if (!layout) continue;
+    const float x = origin_x + cell.col * cell_width_;
+    const float y = origin_y + cell.row * cell_height_;
+    auto item = command(PLAINROOT_RENDER_COMMAND_TEXT_LAYOUT, x, y + baseline_, 0, 0, cell.foreground);
+    item.layout = layout;
+    item.base.has_clip = 1;
+    item.base.clip_x = x;
+    item.base.clip_y = y;
+    item.base.clip_width = width;
+    item.base.clip_height = cell_height_;
+    if (!emit(item)) return 0;
+    if (((cell.flags & GHOSTTY_STYLE_UNDERLINE_MASK) != 0) &&
+        !emit(command(PLAINROOT_RENDER_COMMAND_RECTANGLE, x, y + baseline_ + 2,
+                      width, 1, cell.foreground))) return 0;
+  }
+  if (!draw_images(GHOSTTY_IMAGE_LAYER_ABOVE_TEXT)) return 0;
+  for (auto it = textures_.begin(); it != textures_.end();) {
+    if (used.contains(it->first)) {
+      ++it;
+    } else {
+      (void)plainroot_toolkit_window_destroy_image_v1(window, it->second.id, nullptr, 0);
+      it = textures_.erase(it);
+    }
+  }
+  GhosttyRenderStateCursor cursor{};
+  cursor.size = sizeof(cursor);
+  if (ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor) == GHOSTTY_SUCCESS &&
+      cursor.visible && cursor.viewport_has_value) {
+    Color ink = foreground;
+    ink[3] = .8F;
+    const float x = origin_x + cursor.viewport_x * cell_width_;
+    const float y = origin_y + (cursor.viewport_y + 1) * cell_height_ - 2;
+    if (!emit(command(PLAINROOT_RENDER_COMMAND_RECTANGLE, x, y, cell_width_, 2, ink))) return 0;
+  }
+  return 1;
+}
+
+}  // namespace plainroot::terminal
