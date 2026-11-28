@@ -1,2 +1,5 @@
 option('terminal', type: 'feature', value: 'auto',
   description: 'Build the graphical terminal and emulation tests when libghostty-vt is available')
+
+option('build_tests', type: 'boolean', value: false,
+       description: 'Include test binaries in the default build')

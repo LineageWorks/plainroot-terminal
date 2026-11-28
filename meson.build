@@ -15,7 +15,8 @@ ghostty = dependency('libghostty-vt-static', version: '>=1.0.2', static: true,
 src = include_directories('src')
 
 pty_test = executable('terminal-pty-test', 'src/pty.cpp', 'tests/pty_test.cpp',
-  include_directories: src, dependencies: [glib, util, threads])
+  include_directories: src, dependencies: [glib, util, threads],
+  build_by_default: get_option('build_tests'))
 test('Terminal shell and PTY lifecycle', pty_test)
 
 if ghostty.found()
@@ -23,7 +24,8 @@ if ghostty.found()
     dependencies: [glib, fribidi, util, threads, ghostty, toolkit, ui, render, image, core, i18n],
     install: true)
   vt_test = executable('terminal-vt-test', 'src/vt.cpp', 'tests/vt_test.cpp',
-    include_directories: src, dependencies: [ghostty, image, core])
+    include_directories: src, dependencies: [ghostty, image, core],
+    build_by_default: get_option('build_tests'))
   test('Terminal Unicode, Kitty graphics and scrollback', vt_test)
   install_data('data/org.plainroot.Terminal.desktop', install_dir: get_option('datadir') / 'applications')
   subdir('po')
