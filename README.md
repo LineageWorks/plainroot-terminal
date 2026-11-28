@@ -12,17 +12,17 @@ the live viewport, and Ctrl+Shift+V pastes text. Images use direct PNG, RGB,
 or RGBA payloads with bounded storage. The terminal uses fixed cell
 coordinates in every interface locale.
 
-## Build from Plainroot Desktop
+## Build from Plainroot Desktop Consumers
 
 The native executable needs the static libghostty-vt development package
 (`libghostty-vt-static.pc`, version 1.0.2 or newer). A system installation
 works. For a workspace-local build, follow the [libghostty-vt source
 instructions](https://lib.ghostty.org/vt/installing.html#build-from-source)
-and install it into the Desktop workspace's `build/terminal-deps` directory,
+and install it into the Consumers workspace's `build/terminal-deps` directory,
 or set `PLAINROOT_TERMINAL_BACKEND_PREFIX` to another development prefix.
-Desktop discovers the package in `lib/pkgconfig` under that prefix.
+Consumers discovers the package in `lib/pkgconfig` under that prefix.
 
-Run these commands at the Desktop root:
+Run these commands at the Consumers root:
 
 ```sh
 just run-terminal
