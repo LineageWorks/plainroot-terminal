@@ -14,9 +14,10 @@ coordinates in every interface locale.
 
 ## Build from Plainroot Desktop Consumers
 
-The native executable needs the static libghostty-vt development package
-(`libghostty-vt-static.pc`, version 1.0.2 or newer). A system installation
-works. For a workspace-local build, follow the [libghostty-vt source
+The native executable needs libghostty-vt 1.0.2 or newer. Meson prefers the
+shared library through `libghostty-vt.pc` and also accepts a static-only
+installation through `libghostty-vt-static.pc`. For a workspace-local build,
+follow the [libghostty-vt source
 instructions](https://lib.ghostty.org/vt/installing.html#build-from-source)
 and install it into the Consumers workspace's `build/terminal-deps` directory,
 or set `PLAINROOT_TERMINAL_BACKEND_PREFIX` to another development prefix.

@@ -10,8 +10,15 @@ core = dependency('plainroot-core')
 i18n = dependency('plainroot-i18n')
 util = meson.get_compiler('cpp').find_library('util', required: false)
 threads = dependency('threads')
-ghostty = dependency('libghostty-vt-static', version: '>=1.0.2', static: true,
-                    required: get_option('terminal'))
+terminal = get_option('terminal')
+ghostty = disabler()
+if terminal.allowed()
+  ghostty = dependency('libghostty-vt', version: '>=1.0.2', required: false)
+  if not ghostty.found()
+    ghostty = dependency('libghostty-vt-static', version: '>=1.0.2',
+                         static: true, required: terminal)
+  endif
+endif
 src = include_directories('src')
 
 pty_test = executable('terminal-pty-test', 'src/pty.cpp', 'tests/pty_test.cpp',
