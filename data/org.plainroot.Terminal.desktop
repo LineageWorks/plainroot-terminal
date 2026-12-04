@@ -11,6 +11,6 @@ Comment[ru]=Открыть оболочку по умолчанию
 Comment[ar]=افتح الصدفة الافتراضية
 Comment[he]=פתיחת מעטפת ברירת המחדל
 Exec=plainroot-terminal
-Icon=utilities-terminal
+Icon=plainroot-terminal
 Terminal=false
 Categories=System;TerminalEmulator;
