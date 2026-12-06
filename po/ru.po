@@ -20,3 +20,9 @@ msgstr "Сеанс терминала"
 #: src/main.cpp
 msgid "Could not start Terminal."
 msgstr "Не удалось запустить терминал."
+
+msgid "Close Terminal"
+msgstr "Закрыть терминал"
+
+msgid "Toggle floating mode"
+msgstr "Переключить плавающее окно"

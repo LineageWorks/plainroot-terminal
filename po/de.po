@@ -20,3 +20,9 @@ msgstr "Terminalsitzung"
 #: src/main.cpp
 msgid "Could not start Terminal."
 msgstr "Terminal konnte nicht gestartet werden."
+
+msgid "Close Terminal"
+msgstr "Terminal schließen"
+
+msgid "Toggle floating mode"
+msgstr "Schwebemodus umschalten"

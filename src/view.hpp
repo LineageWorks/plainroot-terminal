@@ -4,8 +4,10 @@
 
 #include <plainroot/toolkit/toolkit.h>
 
+#include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -41,6 +43,7 @@ class View {
       text_{nullptr, plainroot_render_text_context_destroy};
   std::map<std::tuple<std::string, bool, bool>, Text> glyphs_;
   std::map<TextureKey, Texture> textures_;
+  std::optional<std::array<std::array<float, 4>, 2>> theme_defaults_;
   GhosttyRenderState state_ = nullptr;
   GhosttyRenderStateRowIterator rows_ = nullptr;
   GhosttyRenderStateRowCells cells_ = nullptr;

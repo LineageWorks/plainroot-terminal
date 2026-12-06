@@ -1,6 +1,7 @@
 project('plainroot-terminal', 'cpp', version: '0.1.0', meson_version: '>=1.3',
         default_options: ['cpp_std=c++23', 'warning_level=3'])
 glib = dependency('glib-2.0', version: '>=2.66')
+gio = dependency('gio-2.0', version: '>=2.66')
 fribidi = dependency('fribidi')
 toolkit = dependency('plainroot-toolkit')
 ui = dependency('plainroot-ui')
@@ -28,7 +29,7 @@ test('Terminal shell and PTY lifecycle', pty_test)
 
 if ghostty.found()
   executable('plainroot-terminal', 'src/main.cpp', 'src/pty.cpp', 'src/vt.cpp', 'src/view.cpp',
-    dependencies: [glib, fribidi, util, threads, ghostty, toolkit, ui, render, image, core, i18n],
+    dependencies: [glib, gio, fribidi, util, threads, ghostty, toolkit, ui, render, image, core, i18n],
     install: true)
   vt_test = executable('terminal-vt-test', 'src/vt.cpp', 'tests/vt_test.cpp',
     include_directories: src, dependencies: [ghostty, image, core],

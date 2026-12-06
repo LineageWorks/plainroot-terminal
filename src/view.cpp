@@ -20,6 +20,13 @@ using Color = std::array<float, 4>;
 
 Color color(GhosttyColorRgb rgb) { return {rgb.r / 255.F, rgb.g / 255.F, rgb.b / 255.F, 1.F}; }
 
+GhosttyColorRgb terminal_color(const Color &color) {
+  const auto channel = [](float value) {
+    return static_cast<uint8_t>(std::lround(std::clamp(value, 0.F, 1.F) * 255.F));
+  };
+  return {channel(color[0]), channel(color[1]), channel(color[2])};
+}
+
 plainroot_render_command_v2 command(uint32_t type, float x, float y, float width, float height,
                                     const Color &color) {
   plainroot_render_command_v2 result{};
@@ -111,7 +118,7 @@ plainroot_render_text_layout *View::glyph(std::string_view text, bool bold, bool
   const auto key = std::tuple(std::string(text), bold, rtl);
   if (const auto found = glyphs_.find(key); found != glyphs_.end()) return found->second.get();
   if (glyphs_.size() >= 2048) glyphs_.clear();
-  return glyphs_.emplace(key, shape(text, bold)).first->second.get();
+  return glyphs_.emplace(key, shape(text, bold, rtl)).first->second.get();
 }
 
 const View::Texture *View::image(plainroot_toolkit_window *window, GhosttyKittyGraphics graphics,
@@ -151,10 +158,44 @@ const View::Texture *View::image(plainroot_toolkit_window *window, GhosttyKittyG
 int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_ui_context *ui,
                const plainroot_ui_rect_v1 &bounds, plainroot_render_command_list_v2 *commands,
                float scale) {
-  const auto emit = [&](const auto &item) { return plainroot_render_command_list_v2_emit(commands, &item); };
+  const auto emit = [&](plainroot_render_command_v2 item) {
+    auto &command = item.base;
+    const float left = command.has_clip ? std::max(bounds.x, command.clip_x) : bounds.x;
+    const float top = command.has_clip ? std::max(bounds.y, command.clip_y) : bounds.y;
+    const float right = command.has_clip
+        ? std::min(bounds.x + bounds.width, command.clip_x + command.clip_width)
+        : bounds.x + bounds.width;
+    const float bottom = command.has_clip
+        ? std::min(bounds.y + bounds.height, command.clip_y + command.clip_height)
+        : bounds.y + bounds.height;
+    if (right <= left || bottom <= top) return 1;
+    command.has_clip = 1;
+    command.clip_x = left;
+    command.clip_y = top;
+    command.clip_width = right - left;
+    command.clip_height = bottom - top;
+    return plainroot_render_command_list_v2_emit(commands, &item);
+  };
   Color foreground{}, background{};
   (void)plainroot_ui_context_theme_color_v5(ui, PLAINROOT_UI_COLOR_ON_SURFACE_V3, foreground.data());
   (void)plainroot_ui_context_theme_color_v5(ui, PLAINROOT_UI_COLOR_SURFACE_V3, background.data());
+  const std::array defaults{foreground, background};
+  if (!theme_defaults_ || *theme_defaults_ != defaults) {
+    const auto fg = terminal_color(foreground);
+    const auto bg = terminal_color(background);
+    if (ghostty_terminal_set(terminal.get(), GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                             &fg) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_set(terminal.get(), GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                             &bg) == GHOSTTY_SUCCESS)
+      theme_defaults_ = defaults;
+  }
+  GhosttyColorRgb current{};
+  if (ghostty_terminal_get(terminal.get(), GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND,
+                           &current) == GHOSTTY_SUCCESS)
+    foreground = color(current);
+  if (ghostty_terminal_get(terminal.get(), GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND,
+                           &current) == GHOSTTY_SUCCESS)
+    background = color(current);
   const float origin_x = bounds.x + grid_inset;
   const float origin_y = bounds.y + grid_inset;
   if (!emit(command(PLAINROOT_RENDER_COMMAND_RECTANGLE, bounds.x, bounds.y,
@@ -305,11 +346,29 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
   cursor.size = sizeof(cursor);
   if (ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor) == GHOSTTY_SUCCESS &&
       cursor.visible && cursor.viewport_has_value) {
-    Color ink = foreground;
-    ink[3] = .8F;
+    Color ink = ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR,
+                                         &current) == GHOSTTY_SUCCESS
+        ? color(current) : foreground;
     const float x = origin_x + cursor.viewport_x * cell_width_;
-    const float y = origin_y + (cursor.viewport_y + 1) * cell_height_ - 2;
-    if (!emit(command(PLAINROOT_RENDER_COMMAND_RECTANGLE, x, y, cell_width_, 2, ink))) return 0;
+    const float y = origin_y + cursor.viewport_y * cell_height_;
+    const auto rectangle = [&](float left, float top, float width, float height) {
+      return emit(command(PLAINROOT_RENDER_COMMAND_RECTANGLE, left, top,
+                          width, height, ink));
+    };
+    switch (cursor.visual_style) {
+      case GHOSTTY_CURSOR_STYLE_BAR:
+        return rectangle(x, y, 2, cell_height_);
+      case GHOSTTY_CURSOR_STYLE_BLOCK:
+        ink[3] = .35F;
+        return rectangle(x, y, cell_width_, cell_height_);
+      case GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW:
+        return rectangle(x, y, cell_width_, 1) &&
+               rectangle(x, y + cell_height_ - 1, cell_width_, 1) &&
+               rectangle(x, y, 1, cell_height_) &&
+               rectangle(x + cell_width_ - 1, y, 1, cell_height_);
+      default:
+        return rectangle(x, y + cell_height_ - 2, cell_width_, 2);
+    }
   }
   return 1;
 }

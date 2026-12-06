@@ -20,3 +20,9 @@ msgstr "جلسة الطرفية"
 #: src/main.cpp
 msgid "Could not start Terminal."
 msgstr "تعذّر تشغيل الطرفية."
+
+msgid "Close Terminal"
+msgstr "إغلاق الطرفية"
+
+msgid "Toggle floating mode"
+msgstr "تبديل وضع النافذة العائمة"

@@ -20,3 +20,9 @@ msgstr "הפעלת מסוף"
 #: src/main.cpp
 msgid "Could not start Terminal."
 msgstr "לא ניתן להפעיל את המסוף."
+
+msgid "Close Terminal"
+msgstr "סגירת המסוף"
+
+msgid "Toggle floating mode"
+msgstr "החלפת מצב חלון צף"

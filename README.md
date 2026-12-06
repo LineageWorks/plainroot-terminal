@@ -3,14 +3,18 @@
 Plainroot Terminal opens one window into the current user's account shell.
 It starts the shell interactively in the account's home directory. Typing
 `exit` closes the window. The view follows the desktop theme and adjusts the
-PTY size when the window changes size.
+PTY size when the window changes size. The slim header provides Close and
+offers a floating-mode toggle when Hyprland window controls are available.
+The text and image viewport fills the rest of the window.
 
 The first implementation uses libghostty-vt for the terminal state, Unicode
 graphemes, scrollback, and direct Kitty graphics. Plainroot renders the
 terminal cells and images. The pointer wheel scrolls back, typing returns to
 the live viewport, and Ctrl+Shift+V pastes text. Images use direct PNG, RGB,
 or RGBA payloads with bounded storage. The terminal uses fixed cell
-coordinates in every interface locale.
+coordinates in every interface locale. Semantic theme colors supply the
+default foreground and background. ANSI and explicit terminal colors retain
+their own values, and the terminal honors the selected cursor shape.
 
 ## Build from Plainroot Desktop Consumers
 

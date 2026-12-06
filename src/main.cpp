@@ -2,6 +2,8 @@
 #include "view.hpp"
 
 #include <plainroot/i18n/i18n.h>
+#include <plainroot/image/image.h>
+#include <gio/gio.h>
 #include <glib-unix.h>
 
 #include <algorithm>
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -25,6 +28,19 @@ constexpr size_t read_limit = 128 * 1024;
 
 const char *_(const char *message) {
   return plainroot_i18n_gettext_v1("plainroot-terminal", message);
+}
+
+std::string hyprland_controller() {
+  const auto *instance = g_getenv("HYPRLAND_INSTANCE_SIGNATURE");
+  if (!instance || !*instance) return {};
+  const std::filesystem::path name(instance);
+  if (name != name.filename() || name == "." || name == "..") return {};
+  const auto socket = std::filesystem::path(g_get_user_runtime_dir()) /
+                      "hypr" / name / ".socket.sock";
+  std::error_code error;
+  if (!std::filesystem::is_socket(socket, error)) return {};
+  g_autofree char *path = g_find_program_in_path("hyprctl");
+  return path ? path : "";
 }
 
 GhosttyKey terminal_key(uint32_t key, gunichar &scalar) {
@@ -67,6 +83,7 @@ class Window {
       if (source) g_source_remove(source);
     ghostty_key_event_free(key_);
     ghostty_key_encoder_free(encoder_);
+    plainroot_toolkit_app_bar_destroy(app_bar_);
   }
   void run() {
     std::array<char, 512> error{};
@@ -84,6 +101,11 @@ class Window {
     if (!fonts) throw std::runtime_error("terminal font set");
     View view(fonts.get());
     view_ = &view;
+    const plainroot_toolkit_font_resolver_options_v1 chrome_options{
+        sizeof(chrome_options), nullptr, language, nullptr};
+    const std::unique_ptr<plainroot_toolkit_font_set, decltype(&plainroot_toolkit_font_set_destroy)>
+        chrome_fonts(plainroot_toolkit_font_set_create_v1(&chrome_options),
+                     plainroot_toolkit_font_set_destroy);
     plainroot_ui_context_options_v5 context{};
     context.struct_size = sizeof(context);
     context.base.struct_size = sizeof(context.base);
@@ -95,12 +117,14 @@ class Window {
     text.text_direction = plainroot_i18n_get_layout_direction_v1() == PLAINROOT_I18N_LAYOUT_DIRECTION_RTL
         ? PLAINROOT_UI_TEXT_RTL : PLAINROOT_UI_TEXT_LTR;
 
-    ui_.reset(plainroot_toolkit_ui_context_create_with_fonts_v1(fonts.get(), &context));
+    ui_.reset(plainroot_toolkit_ui_context_create_with_fonts_v1(
+        chrome_fonts ? chrome_fonts.get() : fonts.get(), &context));
     if (!ui_ || ghostty_key_encoder_new(nullptr, &encoder_) != GHOSTTY_SUCCESS ||
         ghostty_key_event_new(nullptr, &key_) != GHOSTTY_SUCCESS)
       throw std::runtime_error("terminal view initialization");
     auto *surface = plainroot_ui_box_create_v1(ui_.get(), PLAINROOT_UI_AXIS_VERTICAL, 0, 1);
-    if (!surface || plainroot_ui_context_set_root_v1(ui_.get(), surface) != PLAINROOT_UI_RESULT_OK ||
+    surface_ = surface;
+    if (!surface || !build_chrome() ||
         plainroot_ui_widget_set_input_callbacks_v1(surface, input, committed, scroll, this) !=
             PLAINROOT_UI_RESULT_OK ||
         plainroot_ui_widget_set_render_callback_v1(surface, paint, this) != PLAINROOT_UI_RESULT_OK)
@@ -119,9 +143,15 @@ class Window {
     window_options.minimum_height = 100;
     window_options.ui_context = ui_.get();
     window_options.clear_color[3] = 1;
+    (void)plainroot_toolkit_application_follow_active_theme_v1(
+        app_, ui_.get(), nullptr, 0);
     if (plainroot_toolkit_window_create_v1(app_, &window_options, nullptr, nullptr,
                                          &window_, error.data(), error.size()) !=
         PLAINROOT_TOOLKIT_RESULT_OK) throw std::runtime_error(error.data());
+    (void)plainroot_toolkit_window_set_ready_callback_v1(
+        window_, [](void *data, plainroot_toolkit_window *) {
+          static_cast<Window *>(data)->load_header_icon();
+        }, this);
 
     if (ghostty_terminal_set(terminal_.get(), GHOSTTY_TERMINAL_OPT_USERDATA, this) != GHOSTTY_SUCCESS ||
         ghostty_terminal_set(terminal_.get(), GHOSTTY_TERMINAL_OPT_WRITE_PTY,
@@ -135,6 +165,103 @@ class Window {
   }
 
  private:
+  bool build_chrome() {
+    const auto *title = _("Terminal");
+    const auto *close = _("Close Terminal");
+    const auto *floating = _("Toggle floating mode");
+    hyprctl_ = hyprland_controller();
+    plainroot_toolkit_app_bar_options_v2 options{};
+    options.struct_size = sizeof(options);
+    options.base = {sizeof(options.base), title,
+                    static_cast<uint32_t>(std::strlen(title)), nullptr, 0};
+    if (plainroot_toolkit_app_bar_create_v2(ui_.get(), &options, &app_bar_) !=
+        PLAINROOT_TOOLKIT_RESULT_OK)
+      return false;
+    const plainroot_toolkit_app_bar_action_v2 actions[]{
+        {sizeof(plainroot_toolkit_app_bar_action_v2), 1,
+         PLAINROOT_UI_ICON_DESKTOP_WINDOWS, floating,
+         static_cast<uint32_t>(std::strlen(floating)), 1,
+         [](void *data, plainroot_ui_widget *) { static_cast<Window *>(data)->toggle_floating(); },
+         this},
+        {sizeof(plainroot_toolkit_app_bar_action_v2), 2,
+         PLAINROOT_UI_ICON_CLOSE, close, static_cast<uint32_t>(std::strlen(close)), 1,
+         [](void *data, plainroot_ui_widget *) {
+           auto &self = *static_cast<Window *>(data);
+           (void)plainroot_toolkit_window_request_close(self.window_);
+         }, this},
+    };
+    const bool floating_supported = !hyprctl_.empty();
+    auto *root = plainroot_ui_box_create_v1(ui_.get(), PLAINROOT_UI_AXIS_VERTICAL, 0, 1);
+    return root && plainroot_toolkit_app_bar_set_actions_v2(
+        app_bar_, nullptr, actions + (floating_supported ? 0 : 1),
+        floating_supported ? 2U : 1U) == PLAINROOT_TOOLKIT_RESULT_OK &&
+        plainroot_ui_widget_add_child_v1(root, plainroot_toolkit_app_bar_get_widget_v1(app_bar_)) ==
+            PLAINROOT_UI_RESULT_OK &&
+        plainroot_ui_widget_add_child_v1(root, surface_) == PLAINROOT_UI_RESULT_OK &&
+        plainroot_ui_context_set_root_v1(ui_.get(), root) == PLAINROOT_UI_RESULT_OK;
+  }
+
+  void toggle_floating() {
+    const auto request =
+        "for _, window in pairs(hl.get_windows()) do if window.pid == " +
+        std::to_string(getpid()) + " and window.class == 'org.plainroot.Terminal' then "
+        "hl.dispatch(hl.dsp.window.float({action='toggle', window=window})); return end end";
+    g_autoptr(GError) error = nullptr;
+    g_autoptr(GSubprocess) command = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDOUT_SILENCE, &error, hyprctl_.c_str(), "eval",
+        request.c_str(), nullptr);
+    if (command != nullptr) {
+      g_subprocess_wait_check_async(
+          command, nullptr, [](GObject *object, GAsyncResult *result, gpointer) {
+            g_autoptr(GError) error = nullptr;
+            if (!g_subprocess_wait_check_finish(G_SUBPROCESS(object), result, &error) && error)
+              std::fprintf(stderr, "plainroot-terminal: %s\n", error->message);
+          }, nullptr);
+    } else if (error) {
+      std::fprintf(stderr, "plainroot-terminal: %s\n", error->message);
+    }
+    (void)plainroot_ui_widget_accessibility_perform_action_v1(
+        surface_, PLAINROOT_UI_ACCESSIBILITY_ACTION_FOCUS);
+  }
+
+  void load_header_icon() {
+    float surface[4]{};
+    (void)plainroot_ui_context_theme_color_v5(ui_.get(), PLAINROOT_UI_COLOR_SURFACE_V3, surface);
+    const bool dark = 0.2126F * surface[0] + 0.7152F * surface[1] +
+                          0.0722F * surface[2] < 0.5F;
+    const auto relative = std::filesystem::path("icons") /
+        (dark ? "Plainroot-Dark" : "Plainroot-Light") /
+        "48x48/apps/plainroot-terminal.png";
+    const auto load = [&](const char *directory) {
+      plainroot_image *raw = nullptr;
+      const auto path = std::filesystem::path(directory) / relative;
+      if (plainroot_image_load_file_v1(path.c_str(), &raw, nullptr, 0) !=
+          PLAINROOT_IMAGE_RESULT_OK)
+        return false;
+      const std::unique_ptr<plainroot_image, decltype(&plainroot_image_destroy)> image(
+          raw, plainroot_image_destroy);
+      plainroot_image_data_v1 pixels{};
+      pixels.struct_size = sizeof(pixels);
+      if (plainroot_image_get_data_v1(image.get(), &pixels) != PLAINROOT_IMAGE_RESULT_OK)
+        return false;
+      const plainroot_toolkit_image_data_v1 data{sizeof(data), pixels.width, pixels.height,
+          pixels.row_stride, pixels.rgba, pixels.byte_count};
+      plainroot_render_image_id resource{};
+      if (plainroot_toolkit_window_create_image_v1(window_, &data, &resource, nullptr, 0) !=
+          PLAINROOT_TOOLKIT_RESULT_OK)
+        return false;
+      if (plainroot_toolkit_app_bar_set_brand_image_v1(
+              app_bar_, resource, pixels.width, pixels.height) != PLAINROOT_TOOLKIT_RESULT_OK) {
+        (void)plainroot_toolkit_window_destroy_image_v1(window_, resource, nullptr, 0);
+        return false;
+      }
+      return true;
+    };
+    if (load(g_get_user_data_dir())) return;
+    for (auto directories = g_get_system_data_dirs(); *directories; ++directories)
+      if (load(*directories)) return;
+  }
+
   void update_size(const plainroot_ui_rect_v1 &bounds) {
     plainroot_toolkit_window_state_v1 state{};
     state.struct_size = sizeof(state);
@@ -326,6 +453,9 @@ class Window {
       ui_{nullptr, plainroot_ui_context_destroy};
   plainroot_toolkit_application *app_ = nullptr;
   plainroot_toolkit_window *window_ = nullptr;
+  plainroot_toolkit_app_bar *app_bar_ = nullptr;
+  plainroot_ui_widget *surface_ = nullptr;
+  std::string hyprctl_;
   View *view_ = nullptr;
   GhosttyKeyEncoder encoder_ = nullptr;
   GhosttyKeyEvent key_ = nullptr;
