@@ -3,6 +3,7 @@
 
 #include <plainroot/i18n/i18n.h>
 #include <plainroot/image/image.h>
+#include <plainroot/ui/accessibility.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
 
@@ -130,7 +131,10 @@ class Window {
     if (!surface || !build_chrome() ||
         plainroot_ui_widget_set_input_callbacks_v1(surface, input, committed, scroll, this) !=
             PLAINROOT_UI_RESULT_OK ||
-        plainroot_ui_widget_set_render_callback_v1(surface, paint, this) != PLAINROOT_UI_RESULT_OK)
+        plainroot_ui_widget_set_render_callback_v1(surface, paint, this) != PLAINROOT_UI_RESULT_OK ||
+        plainroot_ui_widget_set_accessibility_role_v1(surface, PLAINROOT_UI_WIDGET_TERMINAL) !=
+            PLAINROOT_UI_RESULT_OK ||
+        plainroot_ui_widget_set_accessible_text_v1(surface, "", 0, 0) != PLAINROOT_UI_RESULT_OK)
       throw std::runtime_error("terminal widget initialization");
     const auto *name = _("Terminal session");
     (void)plainroot_ui_widget_set_accessible_name_v1(surface, name, std::strlen(name));
@@ -306,7 +310,8 @@ class Window {
     try {
       self.grid_bounds_ = *bounds;
       self.update_size(*bounds);
-      return self.view_->draw(self.terminal_, self.window_, self.ui_.get(), *bounds, commands, self.scale_);
+      return self.view_->draw(self.terminal_, self.window_, self.ui_.get(), self.surface_,
+                              *bounds, commands, self.scale_);
     } catch (const std::exception &error) {
       std::fprintf(stderr, "plainroot-terminal: %s\n", error.what());
       return 0;

@@ -9,6 +9,11 @@ The text and image viewport fills the rest of the window. When you switch
 back to Terminal, the viewport regains keyboard focus so typing and pasting
 continue in the shell.
 
+When desktop accessibility is enabled, screen readers can inspect the text in
+the visible viewport. Shift+Page Up and Shift+Page Down also change the output
+available to the reader. Text concealed by terminal styling or input with
+echo disabled is excluded.
+
 The first implementation uses libghostty-vt for the terminal state, Unicode
 graphemes, scrollback, and direct Kitty graphics. Plainroot renders the
 terminal cells and images. The pointer wheel scrolls back, Shift+Page Up and

@@ -1,6 +1,7 @@
 #include "view.hpp"
 #include "kitty_paint.hpp"
 
+#include <plainroot/ui/accessibility.h>
 #include <fribidi.h>
 #include <glib.h>
 
@@ -48,6 +49,47 @@ struct Cell {
   GhosttyStyleFlags flags;
   std::string text;
 };
+
+void publish_viewport_text(plainroot_ui_widget *surface, const std::vector<Cell> &cells,
+                           float cell_width, const GhosttyRenderStateCursor &cursor) {
+  constexpr size_t max_bytes = 1024 * 1024;
+  const bool has_caret = cursor.viewport_has_value && cursor.visible;
+  auto last = std::find_if(cells.rbegin(), cells.rend(),
+                           [](const Cell &cell) { return !cell.text.empty(); });
+  int last_row = last == cells.rend() ? -1 : last->row;
+  if (has_caret) last_row = std::max(last_row, static_cast<int>(cursor.viewport_y));
+  std::string text;
+  size_t caret = std::string::npos;
+  const auto publish = [&] {
+    const auto offset = caret == std::string::npos ? text.size() : caret;
+    (void)plainroot_ui_widget_set_accessible_text_v1(
+        surface, text.data(), static_cast<uint32_t>(text.size()), static_cast<uint32_t>(offset));
+  };
+  auto cell = cells.begin();
+  for (int row = 0; row <= last_row; ++row) {
+    if (text.size() == max_bytes) return publish();
+    if (row > 0) text.push_back('\n');
+    unsigned col = 0;
+    const bool caret_on_row = has_caret && row == cursor.viewport_y;
+    for (; cell != cells.end() && cell->row == row; ++cell) {
+      if (cell->text.empty()) continue;
+      const auto padding = cell->col - std::min<unsigned>(col, cell->col);
+      if (padding + cell->text.size() > max_bytes - text.size()) return publish();
+      if (caret_on_row && caret == std::string::npos && cursor.viewport_x <= cell->col)
+        caret = text.size() + cursor.viewport_x - std::min<unsigned>(col, cursor.viewport_x);
+      text.append(padding, ' ');
+      text += cell->text;
+      col = cell->col + (cell->width > cell_width ? 2 : 1);
+    }
+    if (caret_on_row && caret == std::string::npos) {
+      const auto padding = cursor.viewport_x - std::min<unsigned>(col, cursor.viewport_x);
+      if (padding > max_bytes - text.size()) return publish();
+      text.append(padding, ' ');
+      caret = text.size();
+    }
+  }
+  publish();
+}
 
 bool rtl_letter(std::string_view text) {
   if (text.empty()) return false;
@@ -168,8 +210,8 @@ const View::Texture *View::image(plainroot_toolkit_window *window, GhosttyKittyG
 }
 
 int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_ui_context *ui,
-               const plainroot_ui_rect_v1 &bounds, plainroot_render_command_list_v2 *commands,
-               float scale) {
+               plainroot_ui_widget *surface, const plainroot_ui_rect_v1 &bounds,
+               plainroot_render_command_list_v2 *commands, float scale) {
   const auto emit = [&](plainroot_render_command_v2 item) {
     auto &command = item.base;
     const float left = command.has_clip ? std::max(bounds.x, command.clip_x) : bounds.x;
@@ -368,8 +410,11 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
   }
   GhosttyRenderStateCursor cursor{};
   cursor.size = sizeof(cursor);
-  if (ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor) == GHOSTTY_SUCCESS &&
-      cursor.visible && cursor.viewport_has_value) {
+  const bool has_cursor = ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                                                   &cursor) == GHOSTTY_SUCCESS;
+  if (!has_cursor) cursor = {};
+  publish_viewport_text(surface, visible, cell_width_, cursor);
+  if (has_cursor && cursor.visible && cursor.viewport_has_value) {
     Color ink = ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR,
                                          &current) == GHOSTTY_SUCCESS
         ? color(current) : foreground;

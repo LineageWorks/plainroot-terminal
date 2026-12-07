@@ -27,8 +27,8 @@ class View {
   View &operator=(const View &) = delete;
 
   int draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_ui_context *ui,
-           const plainroot_ui_rect_v1 &bounds, plainroot_render_command_list_v2 *commands,
-           float scale);
+           plainroot_ui_widget *surface, const plainroot_ui_rect_v1 &bounds,
+           plainroot_render_command_list_v2 *commands, float scale);
   bool set_font_size(int size);
   int font_size() const { return font_size_; }
   float cell_width() const { return cell_width_; }
