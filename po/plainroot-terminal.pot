@@ -36,3 +36,23 @@ msgstr ""
 #: src/main.cpp:494
 msgid "Could not start Terminal."
 msgstr ""
+
+#: src/main.cpp
+msgid "Monospace font family"
+msgstr ""
+
+#: src/main.cpp
+msgid "FAMILY"
+msgstr ""
+
+#: src/main.cpp
+msgid "Initial text size in logical pixels (8–32)"
+msgstr ""
+
+#: src/main.cpp
+msgid "SIZE"
+msgstr ""
+
+#: src/main.cpp
+msgid "Use --help for supported switches and text sizes."
+msgstr ""
