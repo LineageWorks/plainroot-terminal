@@ -134,7 +134,7 @@ class Window {
       throw std::runtime_error("terminal widget initialization");
     const auto *name = _("Terminal session");
     (void)plainroot_ui_widget_set_accessible_name_v1(surface, name, std::strlen(name));
-    (void)plainroot_ui_widget_accessibility_perform_action_v1(surface, PLAINROOT_UI_ACCESSIBILITY_ACTION_FOCUS);
+    focus_surface();
 
     plainroot_toolkit_window_options_v1 window_options{};
     window_options.struct_size = sizeof(window_options);
@@ -151,6 +151,12 @@ class Window {
     if (plainroot_toolkit_window_create_v1(app_, &window_options, nullptr, nullptr,
                                          &window_, error.data(), error.size()) !=
         PLAINROOT_TOOLKIT_RESULT_OK) throw std::runtime_error(error.data());
+    (void)plainroot_toolkit_window_set_keyboard_focus_callback_v1(
+        window_, [](void *data, plainroot_toolkit_window *, uint32_t focused) {
+          auto &self = *static_cast<Window *>(data);
+          if (focused) self.focus_surface();
+          else self.pasting_ = false;
+        }, this);
     (void)plainroot_toolkit_window_set_ready_callback_v1(
         window_, [](void *data, plainroot_toolkit_window *) {
           static_cast<Window *>(data)->load_header_icon();
@@ -168,6 +174,11 @@ class Window {
   }
 
  private:
+  void focus_surface() {
+    (void)plainroot_ui_widget_accessibility_perform_action_v1(
+        surface_, PLAINROOT_UI_ACCESSIBILITY_ACTION_FOCUS);
+  }
+
   bool build_chrome() {
     const auto *title = _("Terminal");
     const auto *close = _("Close Terminal");
@@ -223,8 +234,7 @@ class Window {
     } else if (error) {
       std::fprintf(stderr, "plainroot-terminal: %s\n", error->message);
     }
-    (void)plainroot_ui_widget_accessibility_perform_action_v1(
-        surface_, PLAINROOT_UI_ACCESSIBILITY_ACTION_FOCUS);
+    focus_surface();
   }
 
   void load_header_icon() {

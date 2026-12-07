@@ -5,7 +5,9 @@ It starts the shell interactively in the account's home directory. Typing
 `exit` closes the window. The view follows the desktop theme and adjusts the
 PTY size when the window changes size. The slim header provides Close and
 offers a floating-mode toggle when Hyprland window controls are available.
-The text and image viewport fills the rest of the window.
+The text and image viewport fills the rest of the window. When you switch
+back to Terminal, the viewport regains keyboard focus so typing and pasting
+continue in the shell.
 
 The first implementation uses libghostty-vt for the terminal state, Unicode
 graphemes, scrollback, and direct Kitty graphics. Plainroot renders the
