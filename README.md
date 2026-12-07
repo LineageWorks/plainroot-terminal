@@ -9,12 +9,19 @@ The text and image viewport fills the rest of the window.
 
 The first implementation uses libghostty-vt for the terminal state, Unicode
 graphemes, scrollback, and direct Kitty graphics. Plainroot renders the
-terminal cells and images. The pointer wheel scrolls back, typing returns to
-the live viewport, and Ctrl+Shift+V pastes text. Images use direct PNG, RGB,
+terminal cells and images. The pointer wheel scrolls back, Shift+Page Up and
+Shift+Page Down move one page at a time, and typing returns to the live
+viewport. Drag across text and press Ctrl+Shift+C to copy the selection as
+plain text (up to 1 MiB), or press Ctrl+Shift+V to paste. Images use direct PNG, RGB,
 or RGBA payloads with bounded storage. The terminal uses fixed cell
 coordinates in every interface locale. Semantic theme colors supply the
 default foreground and background. ANSI and explicit terminal colors retain
 their own values, and the terminal honors the selected cursor shape.
+
+Ctrl+Plus and Ctrl+Minus change the text size and update the PTY grid.
+Ctrl+0 restores the launch size. Set a launch override with `--font-size`
+(8–32 logical pixels) or `--font-family`. The default family comes from the
+system monospace font match.
 
 ## Build from Plainroot Desktop Consumers
 
@@ -32,6 +39,7 @@ Run these commands at the Consumers root:
 ```sh
 just run-terminal
 just --set locale ar run-terminal
+just --set locale en run-terminal --font-size 18 --font-family 'DejaVu Sans Mono'
 just test-project plainroot-terminal
 ```
 

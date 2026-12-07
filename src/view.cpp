@@ -15,7 +15,6 @@
 namespace plainroot::terminal {
 namespace {
 
-constexpr float font_size = 14;
 using Color = std::array<float, 4>;
 
 Color color(GhosttyColorRgb rgb) { return {rgb.r / 255.F, rgb.g / 255.F, rgb.b / 255.F, 1.F}; }
@@ -78,14 +77,8 @@ View::View(plainroot_toolkit_font_set *fonts) {
   }
   const plainroot_render_text_context_options_v3 options{sizeof(options), sources.data(), sources.size()};
   text_.reset(plainroot_render_text_context_create_v3(&options));
-  auto em = shape("M");
-  plainroot_render_text_metrics_v1 metrics{};
-  metrics.struct_size = sizeof(metrics);
-  if (!em || !plainroot_render_text_layout_metrics_v1(em.get(), &metrics) || metrics.advance_x <= 0)
+  if (!set_font_size(default_font_size))
     throw std::runtime_error("terminal font metrics");
-  cell_width_ = std::ceil(metrics.advance_x);
-  cell_height_ = std::ceil(std::max(font_size + 2, metrics.ascent + metrics.descent + metrics.line_gap));
-  baseline_ = metrics.ascent + (cell_height_ - metrics.ascent - metrics.descent) / 2;
 
   if (ghostty_render_state_new(nullptr, &state_) == GHOSTTY_SUCCESS &&
       ghostty_render_state_row_iterator_new(nullptr, &rows_) == GHOSTTY_SUCCESS &&
@@ -105,10 +98,29 @@ View::~View() {
   ghostty_render_state_free(state_);
 }
 
+bool View::set_font_size(int size) {
+  size = std::clamp(size, minimum_font_size, maximum_font_size);
+  if (size == font_size_ && cell_width_ > 0) return true;
+  const int previous = std::exchange(font_size_, size);
+  auto em = shape("M");
+  plainroot_render_text_metrics_v1 metrics{};
+  metrics.struct_size = sizeof(metrics);
+  if (!em || !plainroot_render_text_layout_metrics_v1(em.get(), &metrics) || metrics.advance_x <= 0) {
+    font_size_ = previous;
+    return false;
+  }
+  cell_width_ = std::ceil(metrics.advance_x);
+  cell_height_ = std::ceil(std::max(static_cast<float>(font_size_ + 2),
+                                    metrics.ascent + metrics.descent + metrics.line_gap));
+  baseline_ = metrics.ascent + (cell_height_ - metrics.ascent - metrics.descent) / 2;
+  glyphs_.clear();
+  return true;
+}
+
 View::Text View::shape(std::string_view word, bool bold, bool rtl) const {
   const plainroot_render_text_layout_options_v2 options{
       sizeof(options), {sizeof(options.base), word.data(), static_cast<uint32_t>(word.size()),
-      font_size, rtl ? PLAINROOT_RENDER_TEXT_RTL : PLAINROOT_RENDER_TEXT_LTR, 0, nullptr},
+      static_cast<float>(font_size_), rtl ? PLAINROOT_RENDER_TEXT_RTL : PLAINROOT_RENDER_TEXT_LTR, 0, nullptr},
       bold ? 700.F : 400.F, 0, 0};
   return {plainroot_render_text_layout_create_v2(text_.get(), &options),
           plainroot_render_text_layout_destroy};
@@ -202,12 +214,20 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
                     bounds.width, bounds.height, background))) return 0;
   if (ghostty_render_state_update(state_, terminal.get()) != GHOSTTY_SUCCESS) return 1;
 
+  Color selection_background{}, selection_foreground{};
+  (void)plainroot_ui_context_theme_color_v5(
+      ui, PLAINROOT_UI_COLOR_PRIMARY_V3, selection_background.data());
+  (void)plainroot_ui_context_theme_color_v5(
+      ui, PLAINROOT_UI_COLOR_ON_PRIMARY_V3, selection_foreground.data());
   std::vector<Cell> visible;
   if (ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rows_) != GHOSTTY_SUCCESS)
     return 1;
   uint16_t row = 0;
   while (ghostty_render_state_row_iterator_next(rows_)) {
     if (ghostty_render_state_row_get(rows_, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells_) != GHOSTTY_SUCCESS) break;
+    GhosttyRenderStateRowSelection selected{sizeof(selected), 0, 0};
+    const bool row_selected = ghostty_render_state_row_get(rows_,
+        GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &selected) == GHOSTTY_SUCCESS;
     uint16_t col = 0;
     while (ghostty_render_state_row_cells_next(cells_)) {
       GhosttyColorRgb rgb{};
@@ -239,6 +259,10 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
               ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &width) == GHOSTTY_SUCCESS &&
               width == GHOSTTY_CELL_WIDE_WIDE) cell.width *= 2;
         }
+      }
+      if (row_selected && cell.col >= selected.start_x && cell.col <= selected.end_x) {
+        cell.background = selection_background;
+        cell.foreground = selection_foreground;
       }
       if (cell.background || !cell.text.empty()) visible.push_back(std::move(cell));
     }

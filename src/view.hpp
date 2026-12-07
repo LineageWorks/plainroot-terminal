@@ -15,6 +15,9 @@
 namespace plainroot::terminal {
 
 constexpr float grid_inset = 8;
+constexpr int default_font_size = 14;
+constexpr int minimum_font_size = 8;
+constexpr int maximum_font_size = 32;
 
 class View {
  public:
@@ -26,6 +29,8 @@ class View {
   int draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_ui_context *ui,
            const plainroot_ui_rect_v1 &bounds, plainroot_render_command_list_v2 *commands,
            float scale);
+  bool set_font_size(int size);
+  int font_size() const { return font_size_; }
   float cell_width() const { return cell_width_; }
   float cell_height() const { return cell_height_; }
 
@@ -48,6 +53,7 @@ class View {
   GhosttyRenderStateRowIterator rows_ = nullptr;
   GhosttyRenderStateRowCells cells_ = nullptr;
   GhosttyRenderStateImageIterator images_ = nullptr;
+  int font_size_ = default_font_size;
   float cell_width_ = 0, cell_height_ = 0, baseline_ = 0;
 };
 

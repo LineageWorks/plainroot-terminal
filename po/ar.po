@@ -26,3 +26,23 @@ msgstr "إغلاق الطرفية"
 
 msgid "Toggle floating mode"
 msgstr "تبديل وضع النافذة العائمة"
+
+#: src/main.cpp
+msgid "Monospace font family"
+msgstr "عائلة الخط أحادي المسافة"
+
+#: src/main.cpp
+msgid "FAMILY"
+msgstr "عائلة"
+
+#: src/main.cpp
+msgid "Initial text size in logical pixels (8–32)"
+msgstr "حجم النص الأولي بالبكسل المنطقي (8–32)"
+
+#: src/main.cpp
+msgid "SIZE"
+msgstr "حجم"
+
+#: src/main.cpp
+msgid "Use --help for supported switches and text sizes."
+msgstr "استخدم --help لعرض الخيارات وأحجام النص المدعومة."

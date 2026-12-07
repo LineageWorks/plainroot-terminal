@@ -26,3 +26,23 @@ msgstr "סגירת המסוף"
 
 msgid "Toggle floating mode"
 msgstr "החלפת מצב חלון צף"
+
+#: src/main.cpp
+msgid "Monospace font family"
+msgstr "משפחת גופנים ברוחב קבוע"
+
+#: src/main.cpp
+msgid "FAMILY"
+msgstr "משפחה"
+
+#: src/main.cpp
+msgid "Initial text size in logical pixels (8–32)"
+msgstr "גודל הטקסט ההתחלתי בפיקסלים לוגיים (8–32)"
+
+#: src/main.cpp
+msgid "SIZE"
+msgstr "גודל"
+
+#: src/main.cpp
+msgid "Use --help for supported switches and text sizes."
+msgstr "אפשר להפעיל עם ‎--help‎ כדי לראות את האפשרויות וגדלי הטקסט הנתמכים."

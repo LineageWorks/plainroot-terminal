@@ -47,7 +47,7 @@ GhosttyKey terminal_key(uint32_t key, gunichar &scalar) {
   switch (key) {
     case PLAINROOT_UI_KEY_TAB: return GHOSTTY_KEY_TAB;
     case PLAINROOT_UI_KEY_ENTER: return GHOSTTY_KEY_ENTER;
-    case PLAINROOT_UI_KEY_SPACE: return GHOSTTY_KEY_SPACE;
+    case PLAINROOT_UI_KEY_SPACE: scalar = ' '; return GHOSTTY_KEY_SPACE;
     case PLAINROOT_UI_KEY_ESCAPE: return GHOSTTY_KEY_ESCAPE;
     case PLAINROOT_UI_KEY_BACKSPACE: return GHOSTTY_KEY_BACKSPACE;
     case PLAINROOT_UI_KEY_DELETE: return GHOSTTY_KEY_DELETE;
@@ -85,7 +85,7 @@ class Window {
     ghostty_key_encoder_free(encoder_);
     plainroot_toolkit_app_bar_destroy(app_bar_);
   }
-  void run() {
+  void run(const char *font_family, int font_size) {
     std::array<char, 512> error{};
     const plainroot_toolkit_application_options_v1 app_options{sizeof(app_options), nullptr, 0};
     std::unique_ptr<plainroot_toolkit_application, decltype(&plainroot_toolkit_application_destroy)>
@@ -95,11 +95,14 @@ class Window {
     app_ = app.get();
 
     const auto *language = plainroot_i18n_language_tag_v1();
-    const plainroot_toolkit_font_resolver_options_v1 options{sizeof(options), "monospace", language, nullptr};
+    const plainroot_toolkit_font_resolver_options_v1 options{
+        sizeof(options), font_family ? font_family : "monospace", language, nullptr};
     const std::unique_ptr<plainroot_toolkit_font_set, decltype(&plainroot_toolkit_font_set_destroy)>
         fonts(plainroot_toolkit_font_set_create_v1(&options), plainroot_toolkit_font_set_destroy);
     if (!fonts) throw std::runtime_error("terminal font set");
     View view(fonts.get());
+    if (!view.set_font_size(font_size)) throw std::runtime_error("terminal font size");
+    initial_font_size_ = view.font_size();
     view_ = &view;
     const plainroot_toolkit_font_resolver_options_v1 chrome_options{
         sizeof(chrome_options), nullptr, language, nullptr};
@@ -291,6 +294,7 @@ class Window {
                    plainroot_render_command_list_v2 *commands) noexcept {
     auto &self = *static_cast<Window *>(data);
     try {
+      self.grid_bounds_ = *bounds;
       self.update_size(*bounds);
       return self.view_->draw(self.terminal_, self.window_, self.ui_.get(), *bounds, commands, self.scale_);
     } catch (const std::exception &error) {
@@ -364,17 +368,123 @@ class Window {
     catch (const std::exception &) {}
   }
 
+  void select_pointer(const plainroot_ui_event_v1 &event) {
+    if (event.type == PLAINROOT_UI_EVENT_FOCUS_LOST ||
+        (event.type == PLAINROOT_UI_EVENT_POINTER_UP && (event.x < 0 || event.y < 0))) {
+      drag_anchor_.reset();
+      return;
+    }
+    if (event.type != PLAINROOT_UI_EVENT_POINTER_DOWN &&
+        event.type != PLAINROOT_UI_EVENT_POINTER_MOVE &&
+        event.type != PLAINROOT_UI_EVENT_POINTER_UP) return;
+    const auto cols = size_[0];
+    const auto rows = size_[1];
+    if (cols == 0 || rows == 0) return;
+    const auto coordinate = [](float point, float cell, unsigned limit) {
+      return static_cast<uint16_t>(
+          std::clamp(std::floor(point / cell), 0.F, static_cast<float>(limit - 1)));
+    };
+    const GhosttyPoint position{GHOSTTY_POINT_TAG_VIEWPORT, {.coordinate = {
+        coordinate(event.x - grid_bounds_.x - grid_inset, view_->cell_width(), cols),
+        coordinate(event.y - grid_bounds_.y - grid_inset, view_->cell_height(), rows)}}};
+    if (event.type == PLAINROOT_UI_EVENT_POINTER_DOWN) {
+      clear_selection();
+      GhosttyTrackedGridRef anchor = nullptr;
+      if (ghostty_terminal_grid_ref_track(terminal_.get(), position, &anchor) == GHOSTTY_SUCCESS)
+        drag_anchor_.reset(anchor);
+      return;
+    }
+    if (!drag_anchor_) return;
+    if (event.type == PLAINROOT_UI_EVENT_POINTER_MOVE) {
+      GhosttySelection range{};
+      if (ghostty_tracked_grid_ref_snapshot(drag_anchor_.get(), &range.start) == GHOSTTY_SUCCESS &&
+          ghostty_terminal_grid_ref(terminal_.get(), position, &range.end) == GHOSTTY_SUCCESS)
+        (void)ghostty_terminal_set(terminal_.get(), GHOSTTY_TERMINAL_OPT_SELECTION, &range);
+    } else if (event.type == PLAINROOT_UI_EVENT_POINTER_UP) {
+      drag_anchor_.reset();
+    }
+  }
+
+  void clear_selection() {
+    drag_anchor_.reset();
+    GhosttySelection selection{};
+    if (ghostty_terminal_get(terminal_.get(), GHOSTTY_TERMINAL_DATA_SELECTION, &selection) ==
+        GHOSTTY_SUCCESS) {
+      (void)ghostty_terminal_set(terminal_.get(), GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
+      (void)plainroot_toolkit_window_request_redraw(window_);
+    }
+  }
+
+  void copy_selection() {
+    GhosttySelection selection{};
+    if (ghostty_terminal_get(terminal_.get(), GHOSTTY_TERMINAL_DATA_SELECTION, &selection) !=
+        GHOSTTY_SUCCESS) return;
+    GhosttyFormatter handle = nullptr;
+    if (ghostty_formatter_terminal_new(nullptr, &handle, terminal_.get()) != GHOSTTY_SUCCESS) return;
+    const std::unique_ptr<GhosttyFormatterImpl, decltype(&ghostty_formatter_free)>
+        formatter(handle, ghostty_formatter_free);
+    constexpr bool unwrap = true;
+    if (ghostty_formatter_set(handle, GHOSTTY_FORMATTER_OPT_SELECTION, &selection) != GHOSTTY_SUCCESS ||
+        ghostty_formatter_set(handle, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap) != GHOSTTY_SUCCESS) return;
+    size_t length = 0;
+    if (ghostty_formatter_format_buf(handle, nullptr, 0, &length) != GHOSTTY_OUT_OF_SPACE ||
+        length == 0 || length > write_limit) return;
+    std::vector<uint8_t> bytes(length);
+    if (ghostty_formatter_format_buf(handle, bytes.data(), bytes.size(), &length) !=
+        GHOSTTY_SUCCESS) return;
+    const auto close = [](FILE *file) { (void)std::fclose(file); };
+    const std::unique_ptr<FILE, decltype(close)> file(std::tmpfile(), close);
+    if (file && std::fwrite(bytes.data(), 1, length, file.get()) == length &&
+        std::fflush(file.get()) == 0)
+      (void)plainroot_toolkit_application_set_clipboard_file_v1(
+          app_, fileno(file.get()), length, nullptr, 0);
+  }
+
+  bool zoom(const plainroot_ui_event_v1 &event) {
+    const auto modifier = event.modifiers & (PLAINROOT_UI_MODIFIER_CONTROL |
+        PLAINROOT_UI_MODIFIER_ALT | PLAINROOT_UI_MODIFIER_SUPER);
+    if (modifier != PLAINROOT_UI_MODIFIER_CONTROL ||
+        event.key < PLAINROOT_UI_KEY_CHARACTER_BASE_V1) return false;
+    const auto key = event.key - PLAINROOT_UI_KEY_CHARACTER_BASE_V1;
+    int size = view_->font_size();
+    if (key == '+' || key == '=') ++size;
+    else if (key == '-' || key == '_') --size;
+    else if (key == '0') size = initial_font_size_;
+    else return false;
+    (void)view_->set_font_size(size);
+    return true;
+  }
+
   static plainroot_ui_result_v1 input(void *data, plainroot_ui_widget *,
                                      const plainroot_ui_event_v1 *event, uint8_t *handled) noexcept {
     auto &self = *static_cast<Window *>(data);
-    if (event->type != PLAINROOT_UI_EVENT_KEY_DOWN) return PLAINROOT_UI_RESULT_OK;
     try {
-      if (event->key == PLAINROOT_UI_KEY_PASTE &&
+      if (event->type != PLAINROOT_UI_EVENT_KEY_DOWN) {
+        self.select_pointer(*event);
+        if (event->type == PLAINROOT_UI_EVENT_POINTER_DOWN ||
+            event->type == PLAINROOT_UI_EVENT_POINTER_UP ||
+            (event->type == PLAINROOT_UI_EVENT_POINTER_MOVE && self.drag_anchor_))
+          *handled = PLAINROOT_UI_EVENT_HANDLED;
+        return PLAINROOT_UI_RESULT_OK;
+      }
+      if (self.zoom(*event)) {
+        *handled = PLAINROOT_UI_EVENT_HANDLED;
+      } else if (event->modifiers == PLAINROOT_UI_MODIFIER_SHIFT &&
+          (event->key == PLAINROOT_UI_KEY_PAGE_UP || event->key == PLAINROOT_UI_KEY_PAGE_DOWN)) {
+        const int page = std::max(1, static_cast<int>(self.size_[1]) - 1);
+        self.terminal_.scroll(event->key == PLAINROOT_UI_KEY_PAGE_UP ? -page : page);
+        *handled = PLAINROOT_UI_EVENT_HANDLED;
+      } else if (event->key == PLAINROOT_UI_KEY_COPY &&
+          event->modifiers == (PLAINROOT_UI_MODIFIER_CONTROL | PLAINROOT_UI_MODIFIER_SHIFT)) {
+        self.copy_selection();
+        *handled = PLAINROOT_UI_EVENT_HANDLED;
+      } else if (event->key == PLAINROOT_UI_KEY_PASTE &&
           event->modifiers == (PLAINROOT_UI_MODIFIER_CONTROL | PLAINROOT_UI_MODIFIER_SHIFT)) {
         self.pasting_ = true;
         *handled = PLAINROOT_UI_EVENT_HANDLED;
       } else {
         self.pasting_ = false;
+        self.clear_selection();
         self.encode(event->key, event->modifiers);
         *handled = PLAINROOT_UI_EVENT_HANDLED_NO_DEFAULT_NO_REDRAW;
       }
@@ -416,6 +526,7 @@ class Window {
                                          uint32_t length, uint8_t *handled) noexcept {
     auto &self = *static_cast<Window *>(data);
     try {
+      self.clear_selection();
       self.terminal_.live_view();
       const auto *bytes = reinterpret_cast<const uint8_t *>(text);
       if (std::exchange(self.pasting_, false) && length <= write_limit) {
@@ -457,6 +568,10 @@ class Window {
   plainroot_ui_widget *surface_ = nullptr;
   std::string hyprctl_;
   View *view_ = nullptr;
+  int initial_font_size_ = default_font_size;
+  plainroot_ui_rect_v1 grid_bounds_{};
+  std::unique_ptr<GhosttyTrackedGridRefImpl, decltype(&ghostty_tracked_grid_ref_free)>
+      drag_anchor_{nullptr, ghostty_tracked_grid_ref_free};
   GhosttyKeyEncoder encoder_ = nullptr;
   GhosttyKeyEvent key_ = nullptr;
   unsigned read_source_ = 0, write_source_ = 0, child_source_ = 0;
@@ -467,17 +582,17 @@ class Window {
   float scale_ = 1;
 };
 
-int launch() {
+int launch(const char *font_family, int font_size) {
   Pty pty(Shell::for_current_user());
   Terminal::initialize_process();
-  Window(pty).run();
+  Window(pty).run(font_family, font_size);
   return EXIT_SUCCESS;
 }
 
 }  // namespace
 }  // namespace plainroot::terminal
 
-int main() {
+int main(int argc, char **argv) {
   using namespace plainroot::terminal;
   plainroot_i18n_options_v1 options{};
   options.struct_size = sizeof(options);
@@ -489,7 +604,27 @@ int main() {
     std::fprintf(stderr, "%s\n", error.data());
     return EXIT_FAILURE;
   }
-  try { return launch(); }
+  g_autofree char *family = nullptr;
+  int size = default_font_size;
+  const GOptionEntry entries[]{
+      {"font-family", 0, 0, G_OPTION_ARG_STRING, &family,
+       _("Monospace font family"), _("FAMILY")},
+      {"font-size", 0, 0, G_OPTION_ARG_INT, &size,
+       _("Initial text size in logical pixels (8–32)"), _("SIZE")},
+      {},
+  };
+  g_autoptr(GOptionContext) arguments = g_option_context_new(nullptr);
+  g_option_context_add_main_entries(arguments, entries, nullptr);
+  g_autoptr(GError) argument_error = nullptr;
+  if (!g_option_context_parse(arguments, &argc, &argv, &argument_error)) {
+    std::fprintf(stderr, "%s\n", argument_error->message);
+    return EXIT_FAILURE;
+  }
+  if (argc != 1 || size < minimum_font_size || size > maximum_font_size) {
+    std::fprintf(stderr, "%s\n", _("Use --help for supported switches and text sizes."));
+    return EXIT_FAILURE;
+  }
+  try { return launch(family, size); }
   catch (const std::exception &failure) {
     std::fprintf(stderr, "%s\n%s\n", _("Could not start Terminal."), failure.what());
     return EXIT_FAILURE;
