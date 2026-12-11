@@ -50,8 +50,30 @@ struct Cell {
   std::string text;
 };
 
+bool rtl_letter(std::string_view text) {
+  if (text.empty()) return false;
+  const auto type = fribidi_get_bidi_type(g_utf8_get_char(text.data()));
+  return FRIBIDI_IS_LETTER(type) && FRIBIDI_IS_RTL(type);
+}
+
+size_t rtl_run_end(const std::vector<Cell> &cells, size_t begin) {
+  const auto &first = cells[begin];
+  size_t end = begin + 1;
+  if (!rtl_letter(first.text)) return end;
+  while (end < cells.size()) {
+    const auto &next = cells[end];
+    if (next.row != first.row || next.col != cells[end - 1].col + 1 ||
+        next.flags != first.flags || next.foreground != first.foreground ||
+        !rtl_letter(next.text)) break;
+    ++end;
+  }
+  return end;
+}
+
 void publish_viewport_text(plainroot_ui_widget *surface, const std::vector<Cell> &cells,
-                           float cell_width, const GhosttyRenderStateCursor &cursor) {
+                           float cell_width, float cell_height, float origin_x, float origin_y,
+                           const plainroot_ui_rect_v1 &viewport,
+                           const GhosttyRenderStateCursor &cursor) {
   constexpr size_t max_bytes = 1024 * 1024;
   const bool has_caret = cursor.viewport_has_value && cursor.visible;
   auto last = std::find_if(cells.rbegin(), cells.rend(),
@@ -59,42 +81,64 @@ void publish_viewport_text(plainroot_ui_widget *surface, const std::vector<Cell>
   int last_row = last == cells.rend() ? -1 : last->row;
   if (has_caret) last_row = std::max(last_row, static_cast<int>(cursor.viewport_y));
   std::string text;
+  std::vector<plainroot_ui_accessible_text_span_v1> spans;
   size_t caret = std::string::npos;
   const auto publish = [&] {
     const auto offset = caret == std::string::npos ? text.size() : caret;
-    (void)plainroot_ui_widget_set_accessible_text_v1(
-        surface, text.data(), static_cast<uint32_t>(text.size()), static_cast<uint32_t>(offset));
+    (void)plainroot_ui_widget_set_accessible_text_geometry_v1(
+        surface, text.data(), text.size(), offset, spans.data(), spans.size());
   };
-  auto cell = cells.begin();
+  const auto append = [&](std::string_view value, float x, int row, float width) {
+    const auto start = static_cast<uint32_t>(text.size());
+    text.append(value);
+    const float y = origin_y + row * cell_height;
+    const float visible_width = std::min(width, viewport.x + viewport.width - x);
+    const float visible_height = std::min(cell_height, viewport.y + viewport.height - y);
+    if (visible_width > 0 && visible_height > 0)
+      spans.push_back({start, static_cast<uint32_t>(text.size()),
+                       {sizeof(plainroot_ui_rect_v1), x, y, visible_width, visible_height}});
+  };
+  const auto pad = [&](unsigned begin, unsigned end, int row) {
+    for (unsigned col = begin; col < end; ++col)
+      append(" ", origin_x + col * cell_width, row, cell_width);
+  };
+
+  size_t index = 0, run_end = 0;
+  float run_right = 0;
+  unsigned col = 0;
   for (int row = 0; row <= last_row; ++row) {
     if (text.size() == max_bytes) return publish();
-    if (row > 0) text.push_back('\n');
-    unsigned col = 0;
+    if (row > 0) append("\n", origin_x + col * cell_width, row - 1, cell_width);
+    col = 0;
     const bool caret_on_row = has_caret && row == cursor.viewport_y;
-    for (; cell != cells.end() && cell->row == row; ++cell) {
-      if (cell->text.empty()) continue;
-      const auto padding = cell->col - std::min<unsigned>(col, cell->col);
-      if (padding + cell->text.size() > max_bytes - text.size()) return publish();
-      if (caret_on_row && caret == std::string::npos && cursor.viewport_x <= cell->col)
+    for (; index < cells.size() && cells[index].row == row; ++index) {
+      const auto &cell = cells[index];
+      if (cell.text.empty()) continue;
+      const auto padding = cell.col - std::min<unsigned>(col, cell.col);
+      if (padding + cell.text.size() > max_bytes - text.size()) return publish();
+      if (caret_on_row && caret == std::string::npos && cursor.viewport_x <= cell.col)
         caret = text.size() + cursor.viewport_x - std::min<unsigned>(col, cursor.viewport_x);
-      text.append(padding, ' ');
-      text += cell->text;
-      col = cell->col + (cell->width > cell_width ? 2 : 1);
+      pad(col, cell.col, row);
+      const float logical_x = origin_x + cell.col * cell_width;
+      if (index >= run_end) {
+        run_end = rtl_run_end(cells, index);
+        run_right = logical_x;
+        for (size_t i = index; i < run_end; ++i) run_right += cells[i].width;
+      }
+      // Match the right-to-left glyph run produced by the renderer.
+      run_right -= cell.width;
+      append(cell.text, run_right, row, cell.width);
+      col = cell.col + (cell.width > cell_width ? 2 : 1);
     }
     if (caret_on_row && caret == std::string::npos) {
       const auto padding = cursor.viewport_x - std::min<unsigned>(col, cursor.viewport_x);
       if (padding > max_bytes - text.size()) return publish();
-      text.append(padding, ' ');
+      pad(col, cursor.viewport_x, row);
+      col += padding;
       caret = text.size();
     }
   }
   publish();
-}
-
-bool rtl_letter(std::string_view text) {
-  if (text.empty()) return false;
-  const auto type = fribidi_get_bidi_type(g_utf8_get_char(text.data()));
-  return FRIBIDI_IS_LETTER(type) && FRIBIDI_IS_RTL(type);
 }
 
 struct Placement {
@@ -366,6 +410,7 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
   }
   if (!draw_images(GHOSTTY_IMAGE_LAYER_BELOW_TEXT)) return 0;
   for (size_t index = 0; index < visible.size();) {
+    const size_t first = index;
     const auto &cell = visible[index++];
     if (cell.text.empty()) continue;
     const bool rtl = rtl_letter(cell.text);
@@ -373,15 +418,10 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
     float width = cell.width;
     // Shape adjacent RTL letters together so joining and visual order are
     // resolved within their original group of terminal columns.
-    uint16_t last_col = cell.col;
-    while (rtl && index < visible.size()) {
-      const auto &next = visible[index];
-      if (next.row != cell.row || next.col != last_col + 1 || next.flags != cell.flags ||
-          next.foreground != cell.foreground || !rtl_letter(next.text)) break;
-      text += next.text;
-      width += next.width;
-      last_col = next.col;
-      ++index;
+    const size_t run_end = rtl_run_end(visible, first);
+    for (; index < run_end; ++index) {
+      text += visible[index].text;
+      width += visible[index].width;
     }
     auto *layout = glyph(text, (cell.flags & GHOSTTY_STYLE_FLAG_BOLD) != 0, rtl);
     if (!layout) continue;
@@ -413,7 +453,8 @@ int View::draw(Terminal &terminal, plainroot_toolkit_window *window, plainroot_u
   const bool has_cursor = ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_CURSOR,
                                                    &cursor) == GHOSTTY_SUCCESS;
   if (!has_cursor) cursor = {};
-  publish_viewport_text(surface, visible, cell_width_, cursor);
+  publish_viewport_text(surface, visible, cell_width_, cell_height_,
+                        origin_x, origin_y, bounds, cursor);
   if (has_cursor && cursor.visible && cursor.viewport_has_value) {
     Color ink = ghostty_render_state_get(state_, GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR,
                                          &current) == GHOSTTY_SUCCESS
