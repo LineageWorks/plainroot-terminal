@@ -24,6 +24,8 @@ or RGBA payloads with bounded storage. The terminal uses fixed cell
 coordinates in every interface locale. Semantic theme colors supply the
 default foreground and background. ANSI and explicit terminal colors retain
 their own values, and the terminal honors the selected cursor shape.
+The focused terminal forwards F1 through F12 and Insert to the PTY,
+including modifier combinations allowed by the compositor.
 
 Ctrl+Plus and Ctrl+Minus change the text size and update the PTY grid.
 Ctrl+0 restores the launch size. Set a launch override with `--font-size`

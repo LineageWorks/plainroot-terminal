@@ -52,6 +52,7 @@ GhosttyKey terminal_key(uint32_t key, gunichar &scalar) {
     case PLAINROOT_UI_KEY_ESCAPE: return GHOSTTY_KEY_ESCAPE;
     case PLAINROOT_UI_KEY_BACKSPACE: return GHOSTTY_KEY_BACKSPACE;
     case PLAINROOT_UI_KEY_DELETE: return GHOSTTY_KEY_DELETE;
+    case PLAINROOT_UI_KEY_INSERT: return GHOSTTY_KEY_INSERT;
     case PLAINROOT_UI_KEY_LEFT: return GHOSTTY_KEY_ARROW_LEFT;
     case PLAINROOT_UI_KEY_RIGHT: return GHOSTTY_KEY_ARROW_RIGHT;
     case PLAINROOT_UI_KEY_UP: return GHOSTTY_KEY_ARROW_UP;
@@ -67,6 +68,8 @@ GhosttyKey terminal_key(uint32_t key, gunichar &scalar) {
     case PLAINROOT_UI_KEY_SELECT_ALL: scalar = 'a'; return GHOSTTY_KEY_A;
     default: break;
   }
+  if (key >= PLAINROOT_UI_KEY_F1 && key <= PLAINROOT_UI_KEY_F12)
+    return static_cast<GhosttyKey>(GHOSTTY_KEY_F1 + key - PLAINROOT_UI_KEY_F1);
   if (key >= PLAINROOT_UI_KEY_CHARACTER_BASE_V1)
     scalar = key - PLAINROOT_UI_KEY_CHARACTER_BASE_V1;
   if (scalar >= 'a' && scalar <= 'z')
