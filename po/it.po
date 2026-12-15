@@ -1,0 +1,49 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: plainroot-terminal 0.1.0\n"
+"PO-Revision-Date: 2026-12-09 11:26+0200\n"
+"Last-Translator: PlainrootDE contributors\n"
+"Language-Team: Italian\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#: src/main.cpp
+msgid "Terminal"
+msgstr "Terminale"
+
+#: src/main.cpp
+msgid "Terminal session"
+msgstr "Sessione del terminale"
+
+#: src/main.cpp
+msgid "Could not start Terminal."
+msgstr "Impossibile avviare il terminale."
+
+msgid "Close Terminal"
+msgstr "Chiudi terminale"
+
+msgid "Toggle floating mode"
+msgstr "Attiva o disattiva la modalità mobile"
+
+#: src/main.cpp
+msgid "Monospace font family"
+msgstr "Famiglia di caratteri a spaziatura fissa"
+
+#: src/main.cpp
+msgid "FAMILY"
+msgstr "FAMIGLIA"
+
+#: src/main.cpp
+msgid "Initial text size in logical pixels (8–32)"
+msgstr "Dimensione iniziale del testo in pixel logici (8–32)"
+
+#: src/main.cpp
+msgid "SIZE"
+msgstr "DIMENSIONE"
+
+#: src/main.cpp
+msgid "Use --help for supported switches and text sizes."
+msgstr "Usa --help per visualizzare le opzioni e le dimensioni del testo supportate."
